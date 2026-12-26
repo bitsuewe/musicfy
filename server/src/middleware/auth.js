@@ -1,5 +1,6 @@
 import { logger } from '../utils/logger.js';
 import { validateSession } from '../services/sessionService.js';
+import { verifySignedStreamParams } from '../utils/streamSigner.js';
 
 export const extractRawToken = (req) => {
   let rawToken = req.cookies?.musicfy_session || req.cookies?.token;
@@ -81,6 +82,18 @@ export const requireAdmin = (req, res, next) => {
     });
   }
   next();
+};
+
+export const requireAuthOrSignedStream = async (req, res, next) => {
+  const { id } = req.params;
+  const { exp, sig } = req.query || {};
+
+  if (exp !== undefined && sig !== undefined && verifySignedStreamParams(id, exp, sig)) {
+    req.signedStream = true;
+    return next();
+  }
+
+  return requireAuth(req, res, next);
 };
 
 export const authenticate = requireAuth;

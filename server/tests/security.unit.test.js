@@ -6,7 +6,8 @@ process.env.DATABASE_URL = 'postgresql://user:pass@localhost:5432/musicfy_test';
 process.env.NODE_ENV = 'test';
 
 const { errorHandler } = await import('../src/middleware/errorHandler.js');
-const { extractRawToken, requireAdmin } = await import('../src/middleware/auth.js');
+const { extractRawToken, requireAdmin, requireAuthOrSignedStream } = await import('../src/middleware/auth.js');
+const { createSignedStreamParams, verifySignedStreamParams } = await import('../src/utils/streamSigner.js');
 const { validateAddTrackInput } = await import('../src/validators/playlistValidator.js');
 const { validateRegisterInput, validateLoginInput } = await import('../src/validators/authValidator.js');
 const { signToken, verifyToken } = await import('../src/utils/jwt.js');
@@ -126,4 +127,50 @@ test('seed refuses destructive run in production', async () => {
 
   process.env.NODE_ENV = prevEnv;
   if (prevFlag !== undefined) process.env.ALLOW_DESTRUCTIVE_SEED = prevFlag;
+});
+
+test('streamSigner creates valid scoped HMAC URLs and rejects tampering or expiry', () => {
+  const prevStream = process.env.STREAM_SIGNING_SECRET;
+  const prevJwt = process.env.JWT_SECRET;
+  delete process.env.STREAM_SIGNING_SECRET;
+  delete process.env.JWT_SECRET;
+
+  assert.throws(() => createSignedStreamParams('fHI8X4OXluQ'), /STREAM_SIGNING_SECRET/);
+
+  process.env.STREAM_SIGNING_SECRET = 's'.repeat(40);
+  const { trackId, exp, sig } = createSignedStreamParams('fHI8X4OXluQ', 300);
+
+  assert.equal(verifySignedStreamParams(trackId, exp, sig), true);
+  assert.equal(verifySignedStreamParams('OTHER_TRACK', exp, sig), false);
+  assert.equal(verifySignedStreamParams(trackId, exp + 1, sig), false);
+  assert.equal(verifySignedStreamParams(trackId, exp, sig.slice(0, -1) + (sig.endsWith('A') ? 'B' : 'A')), false);
+  assert.equal(verifySignedStreamParams(trackId, Math.floor(Date.now() / 1000) - 10, sig), false);
+  assert.throws(() => createSignedStreamParams('../bad'), /Invalid track ID/);
+
+  if (prevStream === undefined) delete process.env.STREAM_SIGNING_SECRET;
+  else process.env.STREAM_SIGNING_SECRET = prevStream;
+  if (prevJwt === undefined) delete process.env.JWT_SECRET;
+  else process.env.JWT_SECRET = prevJwt;
+});
+
+test('requireAuthOrSignedStream allows valid signed query without cookie and rejects invalid sig', async () => {
+  const prevStream = process.env.STREAM_SIGNING_SECRET;
+  process.env.STREAM_SIGNING_SECRET = 't'.repeat(40);
+  const { trackId, exp, sig } = createSignedStreamParams('fHI8X4OXluQ', 300);
+
+  let passed = false;
+  const reqOk = { params: { id: trackId }, query: { exp: String(exp), sig }, headers: {}, cookies: {} };
+  await requireAuthOrSignedStream(reqOk, mockRes(), () => { passed = true; });
+  assert.equal(passed, true);
+  assert.equal(reqOk.signedStream, true);
+
+  let rejected = false;
+  const resBad = mockRes();
+  const reqBad = { params: { id: trackId }, query: { exp: String(exp), sig: 'forged' }, headers: {}, cookies: {} };
+  await requireAuthOrSignedStream(reqBad, resBad, () => { rejected = false; });
+  if (resBad.statusCode === 401) rejected = true;
+  assert.equal(rejected, true);
+
+  if (prevStream === undefined) delete process.env.STREAM_SIGNING_SECRET;
+  else process.env.STREAM_SIGNING_SECRET = prevStream;
 });

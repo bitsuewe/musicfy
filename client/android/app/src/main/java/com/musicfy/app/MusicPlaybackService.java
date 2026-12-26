@@ -5,11 +5,14 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.ServiceInfo;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.media.AudioManager;
 import android.os.Binder;
 import android.os.Build;
 import android.os.IBinder;
@@ -43,17 +46,34 @@ public class MusicPlaybackService extends Service {
     public static final String EXTRA_ARTIST = "extra_artist";
     public static final String EXTRA_ARTWORK = "extra_artwork";
     public static final String EXTRA_IS_PLAYING = "extra_is_playing";
+    public static final String EXTRA_POSITION_SEC = "extra_position_sec";
+    public static final String EXTRA_DURATION_SEC = "extra_duration_sec";
 
     private MediaSessionCompat mediaSession;
     private PowerManager.WakeLock wakeLock;
     private NotificationManager notificationManager;
+    private boolean noisyReceiverRegistered = false;
 
     private String currentTitle = "Musicfy";
     private String currentArtist = "Playing Music";
     private volatile String currentArtworkUrl = "";
     private boolean isPlaying = false;
+    private long currentPositionMs = 0L;
+    private long currentDurationMs = 0L;
     private volatile Bitmap currentArtBitmap = null;
     private final ExecutorService artworkExecutor = Executors.newSingleThreadExecutor();
+
+    private final BroadcastReceiver noisyReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            if (AudioManager.ACTION_AUDIO_BECOMING_NOISY.equals(intent.getAction()) && isPlaying) {
+                isPlaying = false;
+                releaseWakeLock();
+                NativeAudioPlugin.notifyAction("pause");
+                updateNotificationAndSession();
+            }
+        }
+    };
 
     private final IBinder binder = new LocalBinder();
 
@@ -69,6 +89,11 @@ public class MusicPlaybackService extends Service {
 
         notificationManager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
         createNotificationChannel();
+
+        try {
+            registerReceiver(noisyReceiver, new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY));
+            noisyReceiverRegistered = true;
+        } catch (Exception ignored) {}
 
         PowerManager powerManager = (PowerManager) getSystemService(Context.POWER_SERVICE);
         if (powerManager != null) {
@@ -142,7 +167,18 @@ public class MusicPlaybackService extends Service {
                 currentArtist = intent.getStringExtra(EXTRA_ARTIST);
                 if (currentArtist == null) currentArtist = "Playing Music";
                 String newArtUrl = intent.getStringExtra(EXTRA_ARTWORK);
-                isPlaying = intent.getBooleanExtra(EXTRA_IS_PLAYING, true);
+                isPlaying = intent.getBooleanExtra(EXTRA_IS_PLAYING, false);
+                currentPositionMs = Math.max(0L, intent.getIntExtra(EXTRA_POSITION_SEC, 0)) * 1000L;
+                int durSec = intent.getIntExtra(EXTRA_DURATION_SEC, 0);
+                if (durSec > 0) {
+                    currentDurationMs = durSec * 1000L;
+                }
+
+                if (isPlaying) {
+                    acquireWakeLock();
+                } else {
+                    releaseWakeLock();
+                }
 
                 if (newArtUrl != null && !newArtUrl.equals(currentArtworkUrl)) {
                     currentArtworkUrl = newArtUrl;
@@ -151,12 +187,6 @@ public class MusicPlaybackService extends Service {
                     loadArtworkAsync(newArtUrl);
                 } else {
                     updateNotificationAndSession();
-                }
-
-                if (isPlaying) {
-                    acquireWakeLock();
-                } else {
-                    releaseWakeLock();
                 }
             } else if (ACTION_PLAY.equals(action)) {
                 NativeAudioPlugin.notifyAction("play");
@@ -168,12 +198,14 @@ public class MusicPlaybackService extends Service {
                 NativeAudioPlugin.notifyAction("prev");
             } else if (ACTION_STOP.equals(action)) {
                 releaseWakeLock();
+                NativeAudioPlugin.notifyAction("stop");
                 stopForegroundCompat();
                 stopSelf();
             }
         }
 
-        return START_STICKY;
+        // Do not respawn an orphaned service with no attached WebView if OS kills the app
+        return START_NOT_STICKY;
     }
 
     private void stopForegroundCompat() {
@@ -244,7 +276,7 @@ public class MusicPlaybackService extends Service {
 
         PlaybackStateCompat.Builder stateBuilder = new PlaybackStateCompat.Builder()
                 .setActions(actions)
-                .setState(state, PlaybackStateCompat.PLAYBACK_POSITION_UNKNOWN, 1.0f);
+                .setState(state, currentPositionMs, isPlaying ? 1.0f : 0.0f);
 
         mediaSession.setPlaybackState(stateBuilder.build());
 
@@ -252,6 +284,10 @@ public class MusicPlaybackService extends Service {
                 .putString(MediaMetadataCompat.METADATA_KEY_TITLE, currentTitle)
                 .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, currentArtist)
                 .putString(MediaMetadataCompat.METADATA_KEY_ALBUM, "Musicfy");
+
+        if (currentDurationMs > 0L) {
+            metaBuilder.putLong(MediaMetadataCompat.METADATA_KEY_DURATION, currentDurationMs);
+        }
 
         if (currentArtBitmap != null) {
             metaBuilder.putBitmap(MediaMetadataCompat.METADATA_KEY_ALBUM_ART, currentArtBitmap);
@@ -327,6 +363,10 @@ public class MusicPlaybackService extends Service {
 
     @Override
     public void onDestroy() {
+        if (noisyReceiverRegistered) {
+            try { unregisterReceiver(noisyReceiver); } catch (Exception ignored) {}
+            noisyReceiverRegistered = false;
+        }
         releaseWakeLock();
         artworkExecutor.shutdownNow();
         if (mediaSession != null) {

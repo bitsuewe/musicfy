@@ -43,7 +43,9 @@ public class NativeAudioPlugin extends Plugin {
         String title = call.getString("title", "Musicfy");
         String artist = call.getString("artist", "Playing Music");
         String artwork = call.getString("artwork", "");
-        Boolean isPlaying = call.getBoolean("isPlaying", true);
+        Boolean isPlaying = call.getBoolean("isPlaying", false);
+        Integer positionSec = call.getInt("position", 0);
+        Integer durationSec = call.getInt("duration", 0);
 
         Context context = getContext();
         if (context != null) {
@@ -52,7 +54,9 @@ public class NativeAudioPlugin extends Plugin {
             intent.putExtra(MusicPlaybackService.EXTRA_TITLE, title);
             intent.putExtra(MusicPlaybackService.EXTRA_ARTIST, artist);
             intent.putExtra(MusicPlaybackService.EXTRA_ARTWORK, artwork);
-            intent.putExtra(MusicPlaybackService.EXTRA_IS_PLAYING, isPlaying != null ? isPlaying : true);
+            intent.putExtra(MusicPlaybackService.EXTRA_IS_PLAYING, isPlaying != null && isPlaying);
+            intent.putExtra(MusicPlaybackService.EXTRA_POSITION_SEC, positionSec != null ? Math.max(0, positionSec) : 0);
+            intent.putExtra(MusicPlaybackService.EXTRA_DURATION_SEC, durationSec != null ? Math.max(0, durationSec) : 0);
 
             try {
                 ContextCompat.startForegroundService(context, intent);

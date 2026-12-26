@@ -2,6 +2,7 @@ import { logger } from '../utils/logger.js';
 import { searchYouTubeTracks, getTrendingTracks, getArtistProfile } from '../services/youtubeService.js';
 import { getPersonalizedRecommendations } from '../services/recommendationService.js';
 import { pipeAudioStream } from '../services/audioStreamService.js';
+import { createSignedStreamParams } from '../utils/streamSigner.js';
 import { prisma } from '../config/db.js';
 
 export const searchMusic = async (req, res) => {
@@ -75,13 +76,37 @@ export const getRecommendations = async (req, res) => {
   }
 };
 
+export const getStreamUrl = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const cleanId = String(id || '').trim();
+    if (!cleanId) {
+      return res.status(400).json({ error: 'Track ID is required' });
+    }
+
+    const { exp, sig, expiresAt } = createSignedStreamParams(cleanId);
+    const protocol = req.headers['x-forwarded-proto']?.split(',')[0]?.trim() || req.protocol || 'https';
+    const host = req.get('host');
+    const url = `${protocol}://${host}/api/music/stream/${encodeURIComponent(cleanId)}?exp=${exp}&sig=${encodeURIComponent(sig)}`;
+
+    return res.json({ url, expiresAt });
+  } catch (err) {
+    logger.error('Get stream URL error:', err);
+    if (err.message?.includes('Invalid track ID')) {
+      return res.status(400).json({ error: 'Invalid YouTube Video ID' });
+    }
+    return res.status(500).json({ error: 'Unable to sign stream URL' });
+  }
+};
+
 export const streamTrack = async (req, res) => {
   try {
     const { id } = req.params;
     if (!id || !id.trim()) {
       return res.status(400).json({ error: 'Track ID is required' });
     }
-    await pipeAudioStream(id.trim(), res, false, 'track.webm', req.headers.range || null);
+    // Prefer Range-capable direct proxy so mobile <audio> seeking works (especially iOS Safari)
+    await pipeAudioStream(id.trim(), res, false, 'track.webm', req.headers.range || null, true);
   } catch (err) {
     logger.error('Stream track error:', err);
     if (!res.headersSent) {

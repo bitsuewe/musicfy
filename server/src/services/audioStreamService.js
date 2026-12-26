@@ -125,7 +125,7 @@ export const getDirectAudioUrl = async (videoId) => {
  * @param {boolean} asDownload 
  * @param {string} filename 
  */
-export const pipeAudioStream = async (videoId, res, asDownload = false, filename = 'track.webm', rangeHeader = null) => {
+export const pipeAudioStream = async (videoId, res, asDownload = false, filename = 'track.webm', rangeHeader = null, preferRangeProxy = false) => {
   const sanitizedId = sanitizeVideoId(videoId);
   if (!sanitizedId) {
     return res.status(400).json({ error: 'Valid YouTube Video ID is required' });
@@ -150,7 +150,8 @@ export const pipeAudioStream = async (videoId, res, asDownload = false, filename
 
   const headers = {
     'Content-Type': 'audio/webm',
-    'Cache-Control': 'private, max-age=3600'
+    'Cache-Control': 'private, max-age=3600',
+    'Accept-Ranges': 'bytes'
   };
 
   if (asDownload) {
@@ -159,10 +160,70 @@ export const pipeAudioStream = async (videoId, res, asDownload = false, filename
 
   const videoUrl = `https://www.youtube.com/watch?v=${sanitizedId}`;
 
-  // When a Range header is present (browser/iOS seeking), prefer Tier 2 proxy so 206 Partial Content works
-  const skipDirectStdout = Boolean(rangeHeader && !asDownload);
+  const tryDirectUrlProxy = async () => {
+    try {
+      const directUrl = await getDirectAudioUrl(sanitizedId);
+      if (!directUrl) return false;
+
+      const reqHeaders = {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+        'Accept': '*/*'
+      };
+      if (rangeHeader && typeof rangeHeader === 'string' && /^bytes=\d*-\d*$/.test(rangeHeader.trim())) {
+        reqHeaders.Range = rangeHeader.trim();
+      }
+
+      const response = await axios({
+        method: 'get',
+        url: directUrl,
+        responseType: 'stream',
+        headers: reqHeaders,
+        validateStatus: (status) => status >= 200 && status < 300,
+        timeout: 20000
+      });
+
+      const contentType = response.headers['content-type'];
+      if (contentType && contentType.startsWith('audio/')) {
+        headers['Content-Type'] = contentType;
+      }
+      if (response.headers['content-length']) {
+        headers['Content-Length'] = response.headers['content-length'];
+      }
+      if (response.headers['content-range']) {
+        headers['Content-Range'] = response.headers['content-range'];
+      }
+
+      const statusCode = response.status === 206 ? 206 : 200;
+      if (res.destroyed || res.writableEnded) {
+        response.data.destroy?.();
+        return true;
+      }
+      if (!res.headersSent) {
+        res.writeHead(statusCode, headers);
+      }
+
+      response.data.pipe(res);
+      res.once('close', () => {
+        if (response.data && response.data.destroy) {
+          response.data.destroy();
+        }
+        releaseSlot();
+      });
+      return true;
+    } catch (err) {
+      logger.warn(`Direct URL proxy warning for ${sanitizedId}:`, err.message);
+      return false;
+    }
+  };
+
+  // Prefer cached Range-capable proxy for <audio> playback (required for iOS Safari & smooth seeking)
+  if ((preferRangeProxy || rangeHeader) && !asDownload) {
+    const proxied = await tryDirectUrlProxy();
+    if (proxied) return;
+  }
 
   // Tier 1: Direct native yt-dlp stdout streaming (stderr ignored to prevent pipe deadlock)
+  const skipDirectStdout = Boolean(rangeHeader && !asDownload);
   const candidateExecutables = skipDirectStdout ? [] : [
     { cmd: 'yt-dlp', args: ['-f', 'bestaudio', '--no-playlist', '-o', '-', videoUrl] },
     { cmd: './yt-dlp', args: ['-f', 'bestaudio', '--no-playlist', '-o', '-', videoUrl] },
@@ -236,55 +297,10 @@ export const pipeAudioStream = async (videoId, res, asDownload = false, filename
     }
   }
 
-  // Tier 2: Fallback via direct URL extraction and axios pipe (supports HTTP Range seeking)
-  try {
-    const directUrl = await getDirectAudioUrl(sanitizedId);
-    if (directUrl) {
-      const reqHeaders = {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-        'Accept': '*/*'
-      };
-      if (rangeHeader && typeof rangeHeader === 'string' && /^bytes=\d*-\d*$/.test(rangeHeader.trim())) {
-        reqHeaders.Range = rangeHeader.trim();
-      }
-
-      const response = await axios({
-        method: 'get',
-        url: directUrl,
-        responseType: 'stream',
-        headers: reqHeaders,
-        validateStatus: (status) => status >= 200 && status < 300,
-        timeout: 20000
-      });
-
-      const contentType = response.headers['content-type'];
-      if (contentType && contentType.startsWith('audio/')) {
-        headers['Content-Type'] = contentType;
-      }
-      if (response.headers['content-length']) {
-        headers['Content-Length'] = response.headers['content-length'];
-      }
-      if (response.headers['content-range']) {
-        headers['Content-Range'] = response.headers['content-range'];
-      }
-      headers['Accept-Ranges'] = 'bytes';
-
-      const statusCode = response.status === 206 ? 206 : 200;
-      if (!res.headersSent) {
-        res.writeHead(statusCode, headers);
-      }
-
-      response.data.pipe(res);
-      res.on('close', () => {
-        if (response.data && response.data.destroy) {
-          response.data.destroy();
-        }
-        releaseSlot();
-      });
-      return;
-    }
-  } catch (err) {
-    logger.warn(`Direct URL fallback error for ${sanitizedId}:`, err.message);
+  // Tier 2 fallback (if not already tried above)
+  if (!((preferRangeProxy || rangeHeader) && !asDownload)) {
+    const proxied = await tryDirectUrlProxy();
+    if (proxied) return;
   }
 
   releaseSlot();

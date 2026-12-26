@@ -6,5 +6,5 @@ module.exports = async function() {
   TrackPlayer.addEventListener(Event.RemoteNext, () => TrackPlayer.skipToNext());
   TrackPlayer.addEventListener(Event.RemotePrevious, () => TrackPlayer.skipToPrevious());
   TrackPlayer.addEventListener(Event.RemoteSeek, (event) => TrackPlayer.seekTo(event.position));
-  TrackPlayer.addEventListener(Event.RemoteStop, () => TrackPlayer.reset());
+  TrackPlayer.addEventListener(Event.RemoteStop, () => TrackPlayer.pause());
 };

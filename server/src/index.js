@@ -49,7 +49,8 @@ const corsOptions = {
     err.statusCode = 403;
     return callback(err, false);
   },
-  credentials: true
+  credentials: true,
+  exposedHeaders: ['Content-Range', 'Accept-Ranges', 'Content-Length']
 };
 
 const io = new Server(server, {
@@ -87,7 +88,7 @@ const authLimiter = rateLimit({
 // Streaming / Download Rate Limiting (yt-dlp Resource Protection)
 const streamLimiter = rateLimit({
   windowMs: 5 * 60 * 1000,
-  max: parseInt(process.env.STREAM_RATE_LIMIT_MAX || '30', 10),
+  max: parseInt(process.env.STREAM_RATE_LIMIT_MAX || '120', 10),
   message: {
     success: false,
     error: {

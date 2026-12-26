@@ -132,14 +132,14 @@ function AppContent() {
       )}
 
       {/* High-Fidelity Audio Engine, Background Keeper & Picture-in-Picture (PiP) Carrier */}
-      <div 
-        aria-hidden="true" 
-        className="fixed pointer-events-none overflow-hidden"
-        style={{ position: 'fixed', bottom: 0, left: 0, width: '200px', height: '120px', opacity: 0.001, pointerEvents: 'none', zIndex: -100 }}
+      {/* Keep YouTube iframe inside viewport behind content (opacity >= 0.01) so desktop browsers don't throttle/pause it on tab switch */}
+      <div
+        aria-hidden="true"
+        style={{ position: 'fixed', bottom: 0, left: 0, width: '240px', height: '135px', opacity: 0.01, pointerEvents: 'none', zIndex: 0, overflow: 'hidden' }}
       >
-        <div id="musicfy-yt-player-iframe" style={{ width: '200px', height: '120px' }} />
-        {/* High-Fidelity Native HTML5 Audio Engine (Both online stream & offline cached tracks) */}
-        <audio id="musicfy-offline-audio" playsInline preload="auto" crossOrigin="anonymous" />
+        <div id="musicfy-yt-player-iframe" style={{ width: '240px', height: '135px' }} />
+        {/* High-Fidelity Native HTML5 Audio Engine (online signed stream & offline cached tracks) */}
+        <audio id="musicfy-offline-audio" playsInline preload="auto" />
         {/* Mobile Background Audio Anchor */}
         <audio
           id="musicfy-bg-audio-anchor"
@@ -154,7 +154,7 @@ function AppContent() {
       </div>
 
       {/* Desktop Sidebar */}
-      <div className="hidden md:block h-full">
+      <div className="hidden md:block h-full relative z-10">
         <Sidebar
           onRequestCreatePlaylist={() => setShowCreatePlaylistModal(true)}
           onRequestAuth={() => setShowAuthModal(true)}
@@ -162,7 +162,7 @@ function AppContent() {
       </div>
 
       {/* Main Content Area */}
-      <div className="flex-1 flex flex-col h-full min-w-0 overflow-hidden">
+      <div className="flex-1 flex flex-col h-full min-w-0 overflow-hidden relative z-10 bg-[#09090B]">
         <Navbar onRequestAuth={() => setShowAuthModal(true)} />
         
         <main className="flex-1 overflow-y-auto bg-[#09090B] pb-24 md:pb-20">

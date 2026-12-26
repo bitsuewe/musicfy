@@ -99,6 +99,9 @@ export const PlayerProvider = ({ children }) => {
   const lastSaveTimeRef = useRef(0);
   const lastSeekTimeRef = useRef(0);
   const initialSeekDoneRef = useRef(false);
+  const playRequestIdRef = useRef(0);
+  const streamExpiresAtRef = useRef(0);
+  const activeAudioIsRemoteRef = useRef(false);
 
   // Synchronous references to avoid stale closure in MediaSession and background events
   const currentTrackRef = useRef(currentTrack);
@@ -383,16 +386,24 @@ export const PlayerProvider = ({ children }) => {
   // (Consolidated visibilitychange listener is defined alongside page lifecycle events below)
 
   // Media Session & Native Android Foreground Notification Sync
+  const syncNativeNotification = useCallback((track, playing, pos = currentTimeRef.current, dur = durationRef.current) => {
+    if (!Capacitor.isNativePlatform() || !track) return;
+    try {
+      NativeAudio.updateTrackInfo({
+        title: track.title || 'Musicfy',
+        artist: track.artistName || 'Playing Music',
+        artwork: track.thumbnail || 'https://i.ytimg.com/vi/fHI8X4OXluQ/hqdefault.jpg',
+        isPlaying: Boolean(playing),
+        position: Math.max(0, Math.round(Number(pos) || 0)),
+        duration: Math.max(0, Math.round(Number(dur) || 0))
+      }).catch(() => {});
+    } catch (e) {}
+  }, []);
+
   const updateMediaSessionMetadata = useCallback((track) => {
-    if (Capacitor.isNativePlatform()) {
-      try {
-        NativeAudio.updateTrackInfo({
-          title: track?.title || 'Musicfy',
-          artist: track?.artistName || 'Playing Music',
-          artwork: track?.thumbnail || 'https://i.ytimg.com/vi/fHI8X4OXluQ/hqdefault.jpg',
-          isPlaying: true
-        }).catch(() => {});
-      } catch (e) {}
+    // Only push native foreground notification if playback is actually active (avoids fake Playing notification & WakeLock on launch)
+    if (isPlayingRef.current) {
+      syncNativeNotification(track, true);
     }
 
     if (!('mediaSession' in navigator) || !track) return;
@@ -412,28 +423,22 @@ export const PlayerProvider = ({ children }) => {
         ]
       });
     } catch (e) {}
-  }, []);
+  }, [syncNativeNotification]);
 
   const updateMediaSessionPlaybackState = useCallback((playing) => {
-    if (Capacitor.isNativePlatform()) {
-      try {
-        NativeAudio.updateTrackInfo({
-          title: currentTrackRef.current?.title || 'Musicfy',
-          artist: currentTrackRef.current?.artistName || 'Playing Music',
-          artwork: currentTrackRef.current?.thumbnail || 'https://i.ytimg.com/vi/fHI8X4OXluQ/hqdefault.jpg',
-          isPlaying: !!playing
-        }).catch(() => {});
-      } catch (e) {}
-    }
+    syncNativeNotification(currentTrackRef.current, playing);
 
     if ('mediaSession' in navigator) {
       try {
         navigator.mediaSession.playbackState = playing ? 'playing' : 'paused';
       } catch (e) {}
     }
-  }, []);
+  }, [syncNativeNotification]);
 
   const updateMediaSessionPosition = useCallback((pos, dur) => {
+    if (isPlayingRef.current) {
+      syncNativeNotification(currentTrackRef.current, true, pos, dur);
+    }
     if ('mediaSession' in navigator && 'setPositionState' in navigator.mediaSession) {
       try {
         const d = Math.max(1, Number(dur) || 200);
@@ -445,7 +450,7 @@ export const PlayerProvider = ({ children }) => {
         });
       } catch (e) {}
     }
-  }, []);
+  }, [syncNativeNotification]);
 
   // Helper to persist state to localStorage
   const saveState = useCallback((overrides = {}) => {
@@ -611,6 +616,9 @@ export const PlayerProvider = ({ children }) => {
           }
         },
         onStateChange: (event) => {
+          // Ignore YouTube iframe events when native <audio> engine is active (prevents dual playback / auto-pause conflicts)
+          if (activeEngineRef.current !== 'youtube') return;
+
           if (event.data === window.YT.PlayerState.PLAYING) {
             isChangingTrackRef.current = false;
             userInitiatedPauseRef.current = false;
@@ -652,7 +660,7 @@ export const PlayerProvider = ({ children }) => {
     });
   };
 
-  const pauseTrack = () => {
+  const pauseTrack = (skipNativeSync = false) => {
     userInitiatedPauseRef.current = true;
     const audioEl = typeof document !== 'undefined' ? document.getElementById('musicfy-offline-audio') : null;
     if (audioEl && !audioEl.paused) audioEl.pause();
@@ -662,7 +670,11 @@ export const PlayerProvider = ({ children }) => {
     setIsPlaying(false);
     stopKeepAliveAudio();
     releaseWakeLock();
-    updateMediaSessionPlaybackState(false);
+    if (!skipNativeSync) {
+      updateMediaSessionPlaybackState(false);
+    } else if ('mediaSession' in navigator) {
+      try { navigator.mediaSession.playbackState = 'paused'; } catch (e) {}
+    }
     saveState();
   };
 
@@ -858,60 +870,17 @@ export const PlayerProvider = ({ children }) => {
 
     recordWebTrackListening(track, false);
 
-    getOfflineAudioUrl(track.id).then((offlineUrl) => {
-      const audioEl = typeof document !== 'undefined' ? document.getElementById('musicfy-offline-audio') : null;
+    const requestId = ++playRequestIdRef.current;
 
-      if (offlineUrl && audioEl) {
-        // High fidelity offline cached track playback
-        activeEngineRef.current = 'audio';
-        if (playerRef.current && playerRef.current.pauseVideo) {
-          try { playerRef.current.pauseVideo(); } catch (e) {}
-        }
-        audioEl.src = offlineUrl;
-        audioEl.currentTime = startTime;
-        audioEl.volume = (isMuted ? 0 : volume) / 100;
-        audioEl.play().catch(() => {});
-        isChangingTrackRef.current = false;
-
-        audioEl.ontimeupdate = () => {
-          if (isScrubbingRef.current) return;
-          const t = Math.round(audioEl.currentTime);
-          setCurrentTime(t);
-          currentTimeRef.current = t;
-        };
-
-        audioEl.onloadedmetadata = () => {
-          if (audioEl.duration && !isNaN(audioEl.duration) && isFinite(audioEl.duration)) {
-            const d = Math.round(audioEl.duration);
-            setDuration(d);
-            updateMediaSessionPosition(startTime, d);
-          }
-        };
-
-        audioEl.onended = () => {
-          recordWebTrackListening(track, true);
-          handleTrackEnded();
-        };
-
-        audioEl.onplay = () => {
-          setIsPlaying(true);
-          updateMediaSessionPlaybackState(true);
-          startKeepAliveAudio();
-        };
-
-        audioEl.onpause = () => {
-          if (userInitiatedPauseRef.current) {
-            setIsPlaying(false);
-            updateMediaSessionPlaybackState(false);
-          }
-        };
-        return;
-      }
-
-      // Online playback via YouTube IFrame Audio Engine
+    const startYouTubeFallback = (audioEl, resumeSec = startTime) => {
+      if (requestId !== playRequestIdRef.current) return;
       activeEngineRef.current = 'youtube';
+      activeAudioIsRemoteRef.current = false;
+      streamExpiresAtRef.current = 0;
+
       if (audioEl) {
         try {
+          audioEl.onerror = null;
           audioEl.pause();
           audioEl.removeAttribute('src');
           audioEl.load();
@@ -922,14 +891,14 @@ export const PlayerProvider = ({ children }) => {
         try {
           playerRef.current.loadVideoById({
             videoId: track.id,
-            startSeconds: startTime || 0
+            startSeconds: resumeSec || 0
           });
           setIsPlaying(true);
           startProgressTimer();
 
           // Resilient fallback to clear isChangingTrackRef once YouTube iframe buffers
           setTimeout(() => {
-            if (isChangingTrackRef.current) {
+            if (isChangingTrackRef.current && requestId === playRequestIdRef.current) {
               isChangingTrackRef.current = false;
               if (isPlayingRef.current && playerRef.current && playerRef.current.playVideo) {
                 try { playerRef.current.playVideo(); } catch (e) {}
@@ -943,6 +912,114 @@ export const PlayerProvider = ({ children }) => {
       } else {
         isChangingTrackRef.current = false;
       }
+    };
+
+    const startDirectAudio = (audioEl, src, resumeSec, isRemote, expiresAtMs = 0) => {
+      if (!audioEl || requestId !== playRequestIdRef.current) return;
+      activeEngineRef.current = 'audio';
+      activeAudioIsRemoteRef.current = isRemote;
+      streamExpiresAtRef.current = expiresAtMs;
+
+      if (playerRef.current && playerRef.current.pauseVideo) {
+        try { playerRef.current.pauseVideo(); } catch (e) {}
+      }
+
+      let fellBack = false;
+      audioEl.onerror = () => {
+        if (requestId !== playRequestIdRef.current || fellBack) return;
+        if (isRemote) {
+          fellBack = true;
+          const resumeAt = Math.max(0, Math.round(audioEl.currentTime || resumeSec || 0));
+          startYouTubeFallback(audioEl, resumeAt);
+        }
+      };
+
+      audioEl.onloadedmetadata = () => {
+        if (requestId !== playRequestIdRef.current) return;
+        if (resumeSec > 0) {
+          try { audioEl.currentTime = resumeSec; } catch (e) {}
+        }
+        if (audioEl.duration && !isNaN(audioEl.duration) && isFinite(audioEl.duration)) {
+          const d = Math.round(audioEl.duration);
+          setDuration(d);
+          updateMediaSessionPosition(resumeSec, d);
+        }
+      };
+
+      audioEl.ontimeupdate = () => {
+        if (requestId !== playRequestIdRef.current || isScrubbingRef.current) return;
+        const t = Math.round(audioEl.currentTime);
+        setCurrentTime(t);
+        currentTimeRef.current = t;
+      };
+
+      audioEl.onended = () => {
+        if (requestId !== playRequestIdRef.current) return;
+        recordWebTrackListening(track, true);
+        handleTrackEnded();
+      };
+
+      audioEl.onplay = () => {
+        if (requestId !== playRequestIdRef.current) return;
+        setIsPlaying(true);
+        updateMediaSessionPlaybackState(true);
+        startKeepAliveAudio();
+      };
+
+      audioEl.onpause = () => {
+        if (requestId !== playRequestIdRef.current) return;
+        if (userInitiatedPauseRef.current) {
+          setIsPlaying(false);
+          updateMediaSessionPlaybackState(false);
+        } else if (isPlayingRef.current && !isChangingTrackRef.current && !audioEl.ended) {
+          // Guard against unintended background/tab-switch pause when the user didn't click pause
+          audioEl.play().catch(() => {});
+        }
+      };
+
+      audioEl.src = src;
+      audioEl.volume = (isMuted ? 0 : volume) / 100;
+      if (!isRemote && resumeSec > 0) {
+        try { audioEl.currentTime = resumeSec; } catch (e) {}
+      }
+      audioEl.play().catch((err) => {
+        if (requestId !== playRequestIdRef.current) return;
+        if (isRemote && !fellBack && err?.name !== 'AbortError' && err?.name !== 'NotAllowedError') {
+          fellBack = true;
+          startYouTubeFallback(audioEl, resumeSec);
+        }
+      });
+      isChangingTrackRef.current = false;
+    };
+
+    getOfflineAudioUrl(track.id).then(async (offlineUrl) => {
+      if (requestId !== playRequestIdRef.current) return;
+      const audioEl = typeof document !== 'undefined' ? document.getElementById('musicfy-offline-audio') : null;
+
+      // 1. Offline cached track (zero latency, native background audio)
+      if (offlineUrl && audioEl) {
+        startDirectAudio(audioEl, offlineUrl, startTime, false, 0);
+        return;
+      }
+
+      // 2. Signed-in online track via short-lived HMAC-signed <audio> stream (keeps playing with screen off!)
+      if (userRef.current && audioEl && (typeof navigator === 'undefined' || navigator.onLine)) {
+        try {
+          const res = await api.post(`/music/stream-url/${encodeURIComponent(track.id)}`);
+          if (requestId !== playRequestIdRef.current) return;
+          const signedUrl = res.data?.url;
+          const expiresAtMs = res.data?.expiresAt ? Date.parse(res.data.expiresAt) : Date.now() + 10 * 60 * 1000;
+          if (signedUrl && typeof signedUrl === 'string' && signedUrl.startsWith('http')) {
+            startDirectAudio(audioEl, signedUrl, startTime, true, expiresAtMs);
+            return;
+          }
+        } catch (err) {
+          // Fall through cleanly to YouTube IFrame engine
+        }
+      }
+
+      // 3. Guest preview or fallback: YouTube IFrame Audio Engine
+      startYouTubeFallback(audioEl, startTime);
     });
   };
 
@@ -962,6 +1039,19 @@ export const PlayerProvider = ({ children }) => {
       updateMediaSessionPlaybackState(false);
       saveState();
     } else {
+      // If resuming a remote signed <audio> URL that has expired (or is within 30s of expiry), mint a fresh one
+      if (
+        activeEngineRef.current === 'audio' &&
+        activeAudioIsRemoteRef.current &&
+        streamExpiresAtRef.current > 0 &&
+        Date.now() > streamExpiresAtRef.current - 30000 &&
+        currentTrackRef.current &&
+        userRef.current
+      ) {
+        playTrack(currentTrackRef.current, queueRef.current, currentTimeRef.current);
+        return;
+      }
+
       userInitiatedPauseRef.current = false;
       startKeepAliveAudio();
       requestWakeLock();
@@ -1179,6 +1269,21 @@ export const PlayerProvider = ({ children }) => {
         if (audioContextRef.current && audioContextRef.current.state === 'suspended') {
           audioContextRef.current.resume().catch(() => {});
         }
+        if (isPlayingRef.current && !userInitiatedPauseRef.current && !isChangingTrackRef.current) {
+          if (activeEngineRef.current === 'audio') {
+            const audioEl = document.getElementById('musicfy-offline-audio');
+            if (audioEl && audioEl.src && audioEl.paused && !audioEl.ended) {
+              audioEl.play().catch(() => {});
+            }
+          } else if (activeEngineRef.current === 'youtube' && playerRef.current?.playVideo) {
+            try {
+              const st = playerRef.current.getPlayerState?.();
+              if (st !== window.YT?.PlayerState?.PLAYING) {
+                playerRef.current.playVideo();
+              }
+            } catch (e) {}
+          }
+        }
         if (activeEngineRef.current === 'youtube' && playerRef.current && playerRef.current.getCurrentTime) {
           try {
             const time = Math.round(playerRef.current.getCurrentTime());
@@ -1294,6 +1399,10 @@ export const PlayerProvider = ({ children }) => {
   }, [togglePlay, playNext, playPrev, seekTo, toggleMute, saveState]);
 
   // Native Android Media Notification & Lock Screen Action Listener
+  // Keep latest handlers in a ref so the native listener is registered only once (prevents dropped taps)
+  const nativeHandlersRef = useRef({});
+  nativeHandlersRef.current = { togglePlay, pauseTrack, playNext, playPrev, seekTo };
+
   useEffect(() => {
     if (!Capacitor.isNativePlatform()) return;
 
@@ -1301,16 +1410,19 @@ export const PlayerProvider = ({ children }) => {
     try {
       NativeAudio.addListener('mediaAction', (data) => {
         if (!data || !data.action) return;
+        const h = nativeHandlersRef.current;
         if (data.action === 'play') {
-          if (!isPlayingRef.current) togglePlay();
+          if (!isPlayingRef.current) h.togglePlay();
         } else if (data.action === 'pause') {
-          if (isPlayingRef.current) togglePlay();
+          if (isPlayingRef.current) h.pauseTrack();
+        } else if (data.action === 'stop') {
+          h.pauseTrack(true);
         } else if (data.action === 'next') {
-          playNext();
+          h.playNext();
         } else if (data.action === 'prev') {
-          playPrev();
+          h.playPrev();
         } else if (data.action === 'seek' && typeof data.position === 'number') {
-          seekTo(data.position);
+          h.seekTo(data.position);
         }
       }).then(handle => {
         listenerHandle = handle;
@@ -1322,7 +1434,7 @@ export const PlayerProvider = ({ children }) => {
         listenerHandle.remove();
       }
     };
-  }, [togglePlay, playNext, playPrev, seekTo]);
+  }, []);
 
   const addToQueue = (track) => {
     if (!track || !track.id) return;

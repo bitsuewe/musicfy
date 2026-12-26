@@ -79,7 +79,10 @@ export default function Navbar({ onRequestAuth }) {
   };
 
   return (
-    <header className="h-14 sm:h-16 px-3 sm:px-6 bg-[#09090B]/95 backdrop-blur-xl border-b border-[#27272A] flex items-center justify-between sticky top-0 z-20 select-none gap-2">
+    <header
+      className="min-h-14 sm:min-h-16 px-3 sm:px-6 bg-[#09090B]/95 backdrop-blur-xl border-b border-[#27272A] flex items-center justify-between sticky top-0 z-20 select-none gap-2"
+      style={{ paddingTop: 'env(safe-area-inset-top, 0px)' }}
+    >
       {/* Back / Forward Navigation & Unified Global Search Bar */}
       <div className="flex items-center gap-1.5 sm:gap-3 flex-1 min-w-0">
         <div className="hidden sm:flex items-center gap-1.5">

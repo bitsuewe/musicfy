@@ -4,7 +4,7 @@ import * as musicController from '../controllers/musicController.js';
 import * as playlistController from '../controllers/playlistController.js';
 import * as socialController from '../controllers/socialController.js';
 import * as adminController from '../controllers/adminController.js';
-import { requireAuth, optionalAuth, requireAdmin } from '../middleware/auth.js';
+import { requireAuth, optionalAuth, requireAdmin, requireAuthOrSignedStream } from '../middleware/auth.js';
 import { validateRegisterInput, validateLoginInput } from '../validators/authValidator.js';
 import { validatePlaylistInput, validateAddTrackInput } from '../validators/playlistValidator.js';
 
@@ -30,7 +30,8 @@ router.get('/music/search', musicController.searchMusic);
 router.get('/music/trending', musicController.getTrending);
 router.get('/music/artist/:id', musicController.getArtist);
 router.get('/music/recommendations', optionalAuth, musicController.getRecommendations);
-router.get('/music/stream/:id', requireAuth, musicController.streamTrack);
+router.post('/music/stream-url/:id', requireAuth, musicController.getStreamUrl);
+router.get('/music/stream/:id', requireAuthOrSignedStream, musicController.streamTrack);
 router.get('/music/download/:id', requireAuth, musicController.downloadTrack);
 
 // Playlist Endpoints
