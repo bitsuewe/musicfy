@@ -1,8 +1,23 @@
+import { logger } from '../utils/logger.js';
 import axios from 'axios';
 
-// In-memory cache for search & video details to protect API quota & optimize latency
+// Bounded in-memory cache for search & video details to protect API quota & memory
 const searchCache = new Map();
 const CACHE_TTL = 1000 * 60 * 60 * 6; // 6 hours
+const MAX_SEARCH_CACHE_SIZE = 300;
+
+const setSearchCache = (key, data) => {
+  const now = Date.now();
+  if (searchCache.size >= MAX_SEARCH_CACHE_SIZE) {
+    for (const [k, v] of searchCache) {
+      if (now - v.timestamp >= CACHE_TTL || searchCache.size >= MAX_SEARCH_CACHE_SIZE) {
+        searchCache.delete(k);
+      }
+      if (searchCache.size < MAX_SEARCH_CACHE_SIZE) break;
+    }
+  }
+  searchCache.set(key, { data, timestamp: now });
+};
 
 // Curated high-quality music fallback dataset (Real YouTube Video IDs & Metadata)
 export const FALLBACK_TRACKS = [
@@ -230,18 +245,18 @@ export const searchYouTubeTracks = async (query, category = 'all') => {
       }));
 
       if (tracks.length > 0) {
-        searchCache.set(cacheKey, { data: tracks, timestamp: Date.now() });
+        setSearchCache(cacheKey, tracks);
         return tracks;
       }
     } catch (error) {
-      console.warn('YouTube Data API search notice:', error?.response?.data || error.message);
+      logger.warn('YouTube Data API search notice:', error?.response?.data || error.message);
     }
   }
 
   // 2. Dynamic Live YouTube Results
   const liveResults = await fetchLiveYouTubeResults(query);
   if (liveResults && liveResults.length > 0) {
-    searchCache.set(cacheKey, { data: liveResults, timestamp: Date.now() });
+    setSearchCache(cacheKey, liveResults);
     return liveResults;
   }
 
@@ -256,7 +271,7 @@ export const searchYouTubeTracks = async (query, category = 'all') => {
   // If no match was found, return an empty array [] so the UI can display "Can't find this track"
   // NEVER dump unrelated fallback tracks like Blinding Lights or Despacito
   const finalResults = filtered.length > 0 ? filtered : [];
-  searchCache.set(cacheKey, { data: finalResults, timestamp: Date.now() });
+  setSearchCache(cacheKey, finalResults);
   return finalResults;
 };
 
@@ -297,18 +312,18 @@ export const getTrendingTracks = async () => {
       }));
 
       if (tracks.length > 0) {
-        searchCache.set(cacheKey, { data: tracks, timestamp: Date.now() });
+        setSearchCache(cacheKey, tracks);
         return tracks;
       }
     } catch (error) {
-      console.warn('YouTube Trending API notice:', error.message);
+      logger.warn('YouTube Trending API notice:', error.message);
     }
   }
 
   // Live Trending Search
   const liveTrending = await fetchLiveYouTubeResults('Top Global Hits 2026');
   if (liveTrending && liveTrending.length > 0) {
-    searchCache.set(cacheKey, { data: liveTrending, timestamp: Date.now() });
+    setSearchCache(cacheKey, liveTrending);
     return liveTrending;
   }
 
@@ -326,12 +341,9 @@ export const getArtistProfile = async (artistIdOrName) => {
     artistName: topTracks[0]?.artistName || artistIdOrName,
     avatarUrl: topTracks[0]?.thumbnail || "https://images.unsplash.com/photo-1511671782779-c97d3d27a1d4?auto=format&fit=crop&w=600&q=80",
     bannerUrl: "https://images.unsplash.com/photo-1514525253161-7a46d19cd819?auto=format&fit=crop&w=1200&q=80",
-    monthlyListeners: "14,892,104",
-    bio: `Official artist profile for ${artistIdOrName}. Discover discography, top tracks, and albums.`,
+    monthlyListeners: null,
+    bio: `Artist profile for ${artistIdOrName}.`,
     topTracks,
-    albums: [
-      { id: "alb-1", title: `${artistIdOrName} Essentials`, year: 2024, coverUrl: topTracks[0]?.thumbnail },
-      { id: "alb-2", title: "Live & Acoustic", year: 2023, coverUrl: topTracks[1]?.thumbnail || topTracks[0]?.thumbnail }
-    ]
+    albums: []
   };
 };

@@ -56,13 +56,13 @@ export default function Social() {
             >
               <div className="flex items-center gap-4 min-w-0">
                 <img
-                  src={item.user?.avatarUrl || 'https://api.dicebear.com/7.x/bottts/svg?seed=Musicfy'}
+                  src={item.user?.avatar || item.user?.avatarUrl || 'https://api.dicebear.com/7.x/bottts/svg?seed=Musicfy'}
                   alt=""
                   className="w-12 h-12 rounded-full border border-[#27272A] object-cover"
                 />
                 <div className="overflow-hidden min-w-0">
                   <p className="text-xs text-[#A1A1AA]">
-                    <span className="font-bold text-white hover:text-[#34D399]">{item.user?.username}</span> {item.action}
+                    <span className="font-bold text-white hover:text-[#34D399]">{item.user?.username}</span> {item.action || 'listened to'}
                   </p>
                   <h4 className="text-sm font-bold text-white truncate mt-0.5 group-hover:text-[#34D399]">
                     {item.track?.title}

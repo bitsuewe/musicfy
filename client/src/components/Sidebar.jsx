@@ -13,8 +13,8 @@ export default function Sidebar({ onRequestCreatePlaylist, onRequestAuth }) {
     loadPlaylists();
 
     const handleUpdate = () => loadPlaylists();
-    window.addEventListener('spicify_playlists_updated', handleUpdate);
-    return () => window.removeEventListener('spicify_playlists_updated', handleUpdate);
+    window.addEventListener('musicfy_playlists_updated', handleUpdate);
+    return () => window.removeEventListener('musicfy_playlists_updated', handleUpdate);
   }, [user]);
 
   const loadPlaylists = () => {
@@ -161,7 +161,7 @@ export default function Sidebar({ onRequestCreatePlaylist, onRequestAuth }) {
               className="flex items-center gap-2.5 cursor-pointer group flex-1 min-w-0"
             >
               <img
-                src={user.avatarUrl || `https://api.dicebear.com/7.x/bottts/svg?seed=${user.username}`}
+                src={user.avatarUrl || user.avatar || `https://api.dicebear.com/7.x/bottts/svg?seed=${encodeURIComponent(user.username || 'user')}`}
                 alt={user.username}
                 className="w-8 h-8 rounded-full bg-[#282828] border border-[#3E3E3E] object-cover group-hover:border-[#1DB954] transition-colors shrink-0"
               />

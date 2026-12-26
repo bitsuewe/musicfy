@@ -109,7 +109,7 @@ export const recordWebTrackLike = async (track, isLiked) => {
         durationSec: track.durationSec || 200,
         category: track.category || 'Music'
       },
-      playCount: 1,
+      playCount: 0,
       completionCount: 0,
       lastPlayedAt: Date.now(),
       liked: false
@@ -184,16 +184,6 @@ export const syncWebSmartDownloads = async () => {
 
     const { allTracks, autoCachedTracks } = await getAllDownloadedTracks();
 
-    // Clean up any previously auto-cached tracks that this user never actually listened to
-    if (autoCachedTracks.length > 0) {
-      for (const autoTrack of autoCachedTracks) {
-        const match = userStats.find((s) => String(s.trackId || s.id) === String(autoTrack.id) || String(s.id) === `${userId}::${autoTrack.id}`);
-        if (!match || (Number(match.playCount) || 0) < 1) {
-          await removeTrackDownload(autoTrack.id);
-        }
-      }
-    }
-
     // Only qualify tracks that THIS user actually listens to often:
     // - Played at least 2 times, OR
     // - Liked and played at least once, OR
@@ -209,7 +199,11 @@ export const syncWebSmartDownloads = async () => {
       return;
     }
 
-    const targetLimit = Math.max(5, Number(settings.smartDownloadLimit) || 20);
+    const parsedLimit = Number(settings.smartDownloadLimit);
+    const targetLimit = Number.isFinite(parsedLimit) ? Math.max(0, parsedLimit) : 20;
+    if (targetLimit === 0) {
+      return;
+    }
 
     // Rank candidate tracks by true affinity score for this user
     const ranked = frequentItems
@@ -226,17 +220,25 @@ export const syncWebSmartDownloads = async () => {
 
     const downloadedIds = new Set(allTracks.map((t) => String(t.id)));
 
-    // Download genuine top affinity songs silently in background
+    // Throttle background downloads (at most 2 new tracks per sync cycle) to avoid hammering yt-dlp
+    const MAX_NEW_PER_SYNC = 2;
+    let downloadedNow = 0;
     for (const track of topCandidates) {
+      if (downloadedNow >= MAX_NEW_PER_SYNC) break;
       const tid = String(track.id || track._id || track.videoId);
       if (!downloadedIds.has(tid)) {
-        await downloadTrackOffline(track, false);
+        const ok = await downloadTrackOffline(track, false);
+        if (ok) downloadedNow += 1;
       }
     }
 
-    // Evict lowest scoring auto-cached tracks if over user's limit
-    if (autoCachedTracks.length > targetLimit) {
-      const scored = autoCachedTracks.map((t) => {
+    // Evict lowest scoring auto-cached tracks only if over user's limit
+    // (Do not purge another local account's cached tracks on login)
+    const userAutoCached = autoCachedTracks.filter((t) =>
+      userStats.some((s) => String(s.trackId || s.id) === String(t.id) || String(s.id) === `${userId}::${t.id}`)
+    );
+    if (userAutoCached.length > targetLimit) {
+      const scored = userAutoCached.map((t) => {
         const match = userStats.find((s) => String(s.trackId || s.id) === String(t.id) || String(s.id) === `${userId}::${t.id}`);
         return {
           id: t.id,
@@ -244,7 +246,7 @@ export const syncWebSmartDownloads = async () => {
         };
       }).sort((a, b) => a.score - b.score);
 
-      const toEvict = scored.slice(0, autoCachedTracks.length - targetLimit);
+      const toEvict = scored.slice(0, userAutoCached.length - targetLimit);
       for (const evict of toEvict) {
         await removeTrackDownload(evict.id);
       }

@@ -6,7 +6,7 @@ export const getLocalPlaylists = (userId) => {
   try {
     if (!userId) return [];
     const key = getPlaylistsKey(userId);
-    const raw = localStorage.getItem(key) || localStorage.getItem('spicify_user_playlists');
+    const raw = localStorage.getItem(key);
     return raw ? JSON.parse(raw) : [];
   } catch (e) {
     return [];
@@ -74,9 +74,9 @@ export const createNewPlaylist = async ({ title, description, isCollab = false, 
       });
       if (res.data.playlist) {
         const saved = res.data.playlist;
-        const currentLocals = getLocalPlaylists();
-        saveLocalPlaylists([saved, ...currentLocals.filter(p => p.id !== saved.id)]);
-        window.dispatchEvent(new CustomEvent('spicify_playlists_updated'));
+        const currentLocals = getLocalPlaylists(user.id);
+        saveLocalPlaylists([saved, ...currentLocals.filter(p => p.id !== saved.id)], user.id);
+        window.dispatchEvent(new CustomEvent('musicfy_playlists_updated'));
         return saved;
       }
     } catch (e) {
@@ -85,23 +85,23 @@ export const createNewPlaylist = async ({ title, description, isCollab = false, 
   }
 
   // 2. Local fallback
-  const currentLocals = getLocalPlaylists();
+  const currentLocals = getLocalPlaylists(user.id);
   const updated = [localObj, ...currentLocals];
-  saveLocalPlaylists(updated);
-  window.dispatchEvent(new CustomEvent('spicify_playlists_updated'));
+  saveLocalPlaylists(updated, user.id);
+  window.dispatchEvent(new CustomEvent('musicfy_playlists_updated'));
   return localObj;
 };
 
 export const addTrackToSpecificPlaylist = async (playlistId, track, user) => {
-  // 1. Try DB
+  if (!track?.id) return;
+
+  // 1. Try DB (send both trackId and track to satisfy API contract)
   if (user && !playlistId.startsWith('pl_')) {
-    try {
-      await api.post(`/playlists/${playlistId}/tracks`, { track });
-    } catch (e) {}
+    await api.post(`/playlists/${playlistId}/tracks`, { trackId: track.id, track });
   }
 
   // 2. Update local state
-  const locals = getLocalPlaylists();
+  const locals = getLocalPlaylists(user?.id);
   const updated = locals.map(p => {
     if (p.id === playlistId) {
       const currentTracks = p.tracks || [];
@@ -116,18 +116,16 @@ export const addTrackToSpecificPlaylist = async (playlistId, track, user) => {
     return p;
   });
 
-  saveLocalPlaylists(updated);
-  window.dispatchEvent(new CustomEvent('spicify_playlists_updated'));
+  saveLocalPlaylists(updated, user?.id);
+  window.dispatchEvent(new CustomEvent('musicfy_playlists_updated'));
 };
 
 export const removeTrackFromSpecificPlaylist = async (playlistId, trackId, user) => {
   if (user && !playlistId.startsWith('pl_')) {
-    try {
-      await api.delete(`/playlists/${playlistId}/tracks/${trackId}`);
-    } catch (e) {}
+    await api.delete(`/playlists/${playlistId}/tracks/${trackId}`);
   }
 
-  const locals = getLocalPlaylists();
+  const locals = getLocalPlaylists(user?.id);
   const updated = locals.map(p => {
     if (p.id === playlistId) {
       return {
@@ -138,6 +136,6 @@ export const removeTrackFromSpecificPlaylist = async (playlistId, trackId, user)
     return p;
   });
 
-  saveLocalPlaylists(updated);
-  window.dispatchEvent(new CustomEvent('spicify_playlists_updated'));
+  saveLocalPlaylists(updated, user?.id);
+  window.dispatchEvent(new CustomEvent('musicfy_playlists_updated'));
 };

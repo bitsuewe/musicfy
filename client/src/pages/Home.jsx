@@ -67,8 +67,8 @@ export default function Home({ onAddToPlaylist }) {
     loadOfflineData();
 
     const handlePlaylistUpdate = () => loadPlaylists();
-    window.addEventListener('spicify_playlists_updated', handlePlaylistUpdate);
-    return () => window.removeEventListener('spicify_playlists_updated', handlePlaylistUpdate);
+    window.addEventListener('musicfy_playlists_updated', handlePlaylistUpdate);
+    return () => window.removeEventListener('musicfy_playlists_updated', handlePlaylistUpdate);
   }, [user]);
 
   const loadOfflineData = () => {

@@ -1,18 +1,19 @@
+import { logger } from '../utils/logger.js';
 import { validateSession } from '../services/sessionService.js';
 
-const extractRawToken = (req) => {
-  let rawToken = req.cookies?.spicify_session || req.cookies?.token;
+export const extractRawToken = (req) => {
+  let rawToken = req.cookies?.musicfy_session || req.cookies?.token;
 
-  if (!rawToken && req.headers.cookie) {
-    const match = req.headers.cookie.match(/spicify_session=([^;]+)/);
-    if (match) rawToken = match[1];
+  if (!rawToken && req.headers?.cookie) {
+    const match = req.headers.cookie.match(/(?:^|;\s*)musicfy_session=([^;]+)/);
+    if (match) rawToken = decodeURIComponent(match[1]);
   }
 
-  if (!rawToken && req.headers.authorization?.startsWith('Bearer ')) {
-    rawToken = req.headers.authorization.split(' ')[1];
+  if (!rawToken && req.headers?.authorization?.startsWith('Bearer ')) {
+    rawToken = req.headers.authorization.split(' ')[1]?.trim();
   }
 
-  return rawToken;
+  return rawToken || null;
 };
 
 export const requireAuth = async (req, res, next) => {
@@ -32,7 +33,7 @@ export const requireAuth = async (req, res, next) => {
     const user = await validateSession(rawToken);
 
     if (!user) {
-      res.clearCookie('spicify_session');
+      res.clearCookie('musicfy_session');
       res.clearCookie('token');
       return res.status(401).json({
         success: false,
@@ -47,7 +48,7 @@ export const requireAuth = async (req, res, next) => {
     req.rawToken = rawToken;
     next();
   } catch (err) {
-    console.error('requireAuth Middleware Error:', err);
+    logger.error('requireAuth Middleware Error:', err);
     res.status(500).json({
       success: false,
       error: { code: 'SERVER_ERROR', message: 'Authentication processing failed' }

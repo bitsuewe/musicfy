@@ -13,7 +13,7 @@ const router = Router();
 // Health Check Endpoint (for Render / uptime monitoring)
 router.get('/health', (req, res) => res.json({ status: 'ok', service: 'musicfy-server', timestamp: new Date().toISOString() }));
 
-// Spicify Production Authentication Endpoints
+// Musicfy Authentication Endpoints
 router.post('/auth/register', validateRegisterInput, authController.register);
 router.post('/auth/login', validateLoginInput, authController.login);
 router.post('/auth/logout', authController.logout);
@@ -30,13 +30,13 @@ router.get('/music/search', musicController.searchMusic);
 router.get('/music/trending', musicController.getTrending);
 router.get('/music/artist/:id', musicController.getArtist);
 router.get('/music/recommendations', optionalAuth, musicController.getRecommendations);
-router.get('/music/stream/:id', musicController.streamTrack);
+router.get('/music/stream/:id', requireAuth, musicController.streamTrack);
 router.get('/music/download/:id', requireAuth, musicController.downloadTrack);
 
 // Playlist Endpoints
 router.get('/playlists', optionalAuth, playlistController.getPlaylists);
 router.post('/playlists', requireAuth, validatePlaylistInput, playlistController.createPlaylist);
-router.get('/playlists/:id', playlistController.getPlaylistById);
+router.get('/playlists/:id', optionalAuth, playlistController.getPlaylistById);
 router.patch('/playlists/:id', requireAuth, playlistController.updatePlaylist);
 router.delete('/playlists/:id', requireAuth, playlistController.deletePlaylist);
 router.post('/playlists/:id/tracks', requireAuth, validateAddTrackInput, playlistController.addTrackToPlaylist);
@@ -45,12 +45,14 @@ router.delete('/playlists/:id/tracks/:trackId', requireAuth, playlistController.
 // Social & History Endpoints
 router.post('/tracks/:trackId/like', requireAuth, socialController.toggleLikeTrack);
 router.get('/likes', requireAuth, socialController.getUserLikes);
-router.post('/history', optionalAuth, socialController.logHistory);
-router.get('/history', optionalAuth, socialController.getUserHistory);
-router.get('/users/:id', socialController.getUserProfile);
+router.post('/history', requireAuth, socialController.logHistory);
+router.get('/history', requireAuth, socialController.getUserHistory);
+router.get('/users/:id', optionalAuth, socialController.getUserProfile);
 router.post('/users/:userId/follow', requireAuth, socialController.toggleFollowUser);
-router.get('/social/activity', optionalAuth, socialController.getActivityFeed);
+router.get('/social/activity', requireAuth, socialController.getActivityFeed);
 router.get('/social/notifications', requireAuth, socialController.getNotifications);
+router.patch('/social/notifications/read-all', requireAuth, socialController.markAllNotificationsRead);
+router.patch('/social/notifications/:id/read', requireAuth, socialController.markNotificationRead);
 
 // Admin Endpoints
 router.get('/admin/stats', requireAuth, requireAdmin, adminController.getAdminStats);

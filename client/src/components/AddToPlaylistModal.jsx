@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { X, Plus, Check, FolderPlus, Loader2 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
+import { usePlayer } from '../context/PlayerContext';
 import {
   fetchAllPlaylists,
   createNewPlaylist,
@@ -10,6 +11,7 @@ import {
 
 export default function AddToPlaylistModal({ isOpen, track, onClose }) {
   const { user } = useAuth();
+  const { showToast } = usePlayer();
   const [playlists, setPlaylists] = useState([]);
   const [addedIds, setAddedIds] = useState(new Set());
   const [loading, setLoading] = useState(true);
@@ -99,7 +101,7 @@ export default function AddToPlaylistModal({ isOpen, track, onClose }) {
           })
         );
       } catch (err) {
-        alert('Failed to add track to playlist');
+        showToast('Failed to add track to playlist.');
       }
     }
   };
@@ -116,20 +118,22 @@ export default function AddToPlaylistModal({ isOpen, track, onClose }) {
       );
 
       if (created && created.id) {
-        // Immediately add track to the newly created playlist
+        // Show the created playlist immediately even if adding the track fails
+        setPlaylists((prev) => [created, ...prev.filter((p) => p.id !== created.id)]);
+        setNewPlaylistTitle('');
+        setShowCreateInput(false);
+
         await addTrackToSpecificPlaylist(created.id, track, user);
         const updatedPlaylist = {
           ...created,
           tracks: [{ track }]
         };
 
-        setPlaylists((prev) => [updatedPlaylist, ...prev]);
+        setPlaylists((prev) => prev.map((p) => (p.id === created.id ? updatedPlaylist : p)));
         setAddedIds((prev) => new Set(prev).add(created.id));
-        setNewPlaylistTitle('');
-        setShowCreateInput(false);
       }
     } catch (err) {
-      alert('Failed to create playlist');
+      showToast('Failed to create playlist or add track.');
     } finally {
       setCreating(false);
     }

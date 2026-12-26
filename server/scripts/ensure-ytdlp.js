@@ -44,12 +44,37 @@ const downloadBinary = () => {
   console.log(`[yt-dlp] Downloading official standalone binary from ${url}...`);
 
   const file = fs.createWriteStream(binaryPath);
-  const getFollow = (downloadUrl) => {
+  const getFollow = (downloadUrl, redirectsLeft = 5) => {
+    if (redirectsLeft <= 0) {
+      file.close();
+      fs.unlink(binaryPath, () => {});
+      console.warn('[yt-dlp] Aborted download: too many redirects.');
+      return;
+    }
+    let parsed;
+    try {
+      parsed = new URL(downloadUrl);
+    } catch (e) {
+      file.close();
+      fs.unlink(binaryPath, () => {});
+      console.warn('[yt-dlp] Aborted download: invalid URL.');
+      return;
+    }
+    if (parsed.protocol !== 'https:') {
+      file.close();
+      fs.unlink(binaryPath, () => {});
+      console.warn('[yt-dlp] Aborted download: non-HTTPS redirect blocked.');
+      return;
+    }
     https.get(downloadUrl, (res) => {
       if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-        return getFollow(res.headers.location);
+        res.resume();
+        return getFollow(new URL(res.headers.location, downloadUrl).toString(), redirectsLeft - 1);
       }
       if (res.statusCode !== 200) {
+        res.resume();
+        file.close();
+        fs.unlink(binaryPath, () => {});
         console.warn(`[yt-dlp] Download failed with status ${res.statusCode}`);
         return;
       }
@@ -61,9 +86,11 @@ const downloadBinary = () => {
             fs.chmodSync(binaryPath, 0o755);
           } catch (e) {}
         }
-        console.log(`[yt-dlp] Standalone binary successfully installed at ${binaryPath}`);
+        console.log(`[yt-dlp] Standalone binary installed at ${binaryPath} (verify SHA-256 checksum in CI/Docker builds).`);
       });
     }).on('error', (err) => {
+      file.close();
+      fs.unlink(binaryPath, () => {});
       console.warn('[yt-dlp] Download error:', err.message);
     });
   };

@@ -11,7 +11,7 @@ import api from '../services/api';
 export default function Profile({ onAddToPlaylist }) {
   const { id } = useParams();
   const { user: currentUser } = useAuth();
-  const { playTrack, likedTrackIds, recentlyPlayed } = usePlayer();
+  const { playTrack, likedTrackIds, recentlyPlayed, showToast } = usePlayer();
   const navigate = useNavigate();
   const [profile, setProfile] = useState(null);
   const [isFollowing, setIsFollowing] = useState(false);
@@ -47,6 +47,7 @@ export default function Profile({ onAddToPlaylist }) {
       }
 
       setProfile(userProf);
+      setIsFollowing(Boolean(userProf?.isFollowing));
     } catch (err) {
       console.error('Fetch profile fallback:', err);
       // Fallback to local profile data if network or server error
@@ -72,7 +73,7 @@ export default function Profile({ onAddToPlaylist }) {
         setProfile({
           id: currentUser.id,
           username: currentUser.username,
-          avatarUrl: currentUser.avatarUrl || `https://api.dicebear.com/7.x/bottts/svg?seed=${encodeURIComponent(currentUser.username)}`,
+          avatarUrl: currentUser.avatar || currentUser.avatarUrl || `https://api.dicebear.com/7.x/bottts/svg?seed=${encodeURIComponent(currentUser.username)}`,
           bio: currentUser.bio || 'Exploring atmospheric music on Musicfy.',
           playlists: localPlaylists,
           likes: localLikes.map(t => ({ id: t.id, track: t })),
@@ -121,7 +122,7 @@ export default function Profile({ onAddToPlaylist }) {
       const res = await api.post(`/users/${profile.id}/follow`);
       setIsFollowing(res.data.following);
     } catch (err) {
-      alert('Follow action failed');
+      showToast('Follow action failed. Please try again.');
     }
   };
 

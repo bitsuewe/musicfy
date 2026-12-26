@@ -21,7 +21,13 @@ export default class ErrorBoundary extends React.Component {
 
   handleGoOffline = () => {
     this.setState({ hasError: false, error: null });
-    window.location.href = '/library?tab=downloads';
+    let hasUser = false;
+    try {
+      hasUser = Boolean(localStorage.getItem('musicfy_user'));
+    } catch {
+      hasUser = false;
+    }
+    window.location.href = hasUser ? '/library?tab=downloads' : '/';
   };
 
   render() {

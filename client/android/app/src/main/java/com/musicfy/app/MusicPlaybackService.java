@@ -24,6 +24,8 @@ import androidx.media.app.NotificationCompat.MediaStyle;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 public class MusicPlaybackService extends Service {
 
@@ -48,9 +50,10 @@ public class MusicPlaybackService extends Service {
 
     private String currentTitle = "Musicfy";
     private String currentArtist = "Playing Music";
-    private String currentArtworkUrl = "";
+    private volatile String currentArtworkUrl = "";
     private boolean isPlaying = false;
-    private Bitmap currentArtBitmap = null;
+    private volatile Bitmap currentArtBitmap = null;
+    private final ExecutorService artworkExecutor = Executors.newSingleThreadExecutor();
 
     private final IBinder binder = new LocalBinder();
 
@@ -101,7 +104,7 @@ public class MusicPlaybackService extends Service {
             @Override
             public void onStop() {
                 NativeAudioPlugin.notifyAction("stop");
-                stopForeground(true);
+                stopForegroundCompat();
                 stopSelf();
             }
 
@@ -143,6 +146,8 @@ public class MusicPlaybackService extends Service {
 
                 if (newArtUrl != null && !newArtUrl.equals(currentArtworkUrl)) {
                     currentArtworkUrl = newArtUrl;
+                    // Start/update foreground immediately to satisfy Android 12+ 5s deadline
+                    updateNotificationAndSession();
                     loadArtworkAsync(newArtUrl);
                 } else {
                     updateNotificationAndSession();
@@ -163,7 +168,7 @@ public class MusicPlaybackService extends Service {
                 NativeAudioPlugin.notifyAction("prev");
             } else if (ACTION_STOP.equals(action)) {
                 releaseWakeLock();
-                stopForeground(true);
+                stopForegroundCompat();
                 stopSelf();
             }
         }
@@ -171,9 +176,17 @@ public class MusicPlaybackService extends Service {
         return START_STICKY;
     }
 
+    private void stopForegroundCompat() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            stopForeground(STOP_FOREGROUND_REMOVE);
+        } else {
+            stopForeground(true);
+        }
+    }
+
     private void acquireWakeLock() {
         if (wakeLock != null && !wakeLock.isHeld()) {
-            wakeLock.acquire(12 * 60 * 60 * 1000L); // 12 hours max safety
+            wakeLock.acquire(3 * 60 * 60 * 1000L); // 3 hours max safety
         }
     }
 
@@ -184,26 +197,41 @@ public class MusicPlaybackService extends Service {
     }
 
     private void loadArtworkAsync(final String urlString) {
-        new Thread(new Runnable() {
+        if (urlString == null || !urlString.startsWith("https://")) {
+            currentArtBitmap = null;
+            return;
+        }
+        artworkExecutor.execute(new Runnable() {
             @Override
             public void run() {
                 Bitmap bitmap = null;
+                HttpURLConnection connection = null;
+                InputStream input = null;
                 try {
                     URL url = new URL(urlString);
-                    HttpURLConnection connection = (HttpURLConnection) url.openConnection();
+                    connection = (HttpURLConnection) url.openConnection();
                     connection.setDoInput(true);
                     connection.setConnectTimeout(5000);
                     connection.setReadTimeout(5000);
                     connection.connect();
-                    InputStream input = connection.getInputStream();
-                    bitmap = BitmapFactory.decodeStream(input);
+                    input = connection.getInputStream();
+                    BitmapFactory.Options bounds = new BitmapFactory.Options();
+                    bounds.inSampleSize = 2; // Cap memory usage for notification artwork
+                    bitmap = BitmapFactory.decodeStream(input, null, bounds);
                 } catch (Exception e) {
                     bitmap = null;
+                } finally {
+                    try {
+                        if (input != null) input.close();
+                    } catch (Exception ignored) {}
+                    if (connection != null) connection.disconnect();
                 }
-                currentArtBitmap = bitmap;
-                updateNotificationAndSession();
+                if (urlString.equals(currentArtworkUrl)) {
+                    currentArtBitmap = bitmap;
+                    updateNotificationAndSession();
+                }
             }
-        }).start();
+        });
     }
 
     private void updateNotificationAndSession() {
@@ -300,11 +328,12 @@ public class MusicPlaybackService extends Service {
     @Override
     public void onDestroy() {
         releaseWakeLock();
+        artworkExecutor.shutdownNow();
         if (mediaSession != null) {
             mediaSession.setActive(false);
             mediaSession.release();
         }
-        stopForeground(true);
+        stopForegroundCompat();
         super.onDestroy();
     }
 

@@ -78,9 +78,15 @@ export default function Artist({ onAddToPlaylist }) {
             <h1 className="text-2xl sm:text-4xl md:text-5xl lg:text-6xl font-extrabold text-white tracking-tight leading-tight">
               {profile.artistName}
             </h1>
-            <p className="text-xs sm:text-sm text-[#A1A1AA] font-medium">
-              {profile.monthlyListeners} monthly listeners
-            </p>
+            {profile.monthlyListeners ? (
+              <p className="text-xs sm:text-sm text-[#A1A1AA] font-medium">
+                {profile.monthlyListeners} monthly listeners
+              </p>
+            ) : (
+              <p className="text-xs sm:text-sm text-[#A1A1AA] font-medium">
+                {profile.topTracks?.length || 0} popular tracks
+              </p>
+            )}
           </div>
         </div>
       </div>

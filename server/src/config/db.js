@@ -2,20 +2,17 @@ import 'dotenv/config';
 import pkg from '@prisma/client/default.js';
 const { PrismaClient } = pkg;
 
-const SUPABASE_VERIFIED_URL = "postgresql://postgres.***REMOVED_PROJECT***:lXvzp4gNFJF22K5v@aws-0-us-east-2.pooler.supabase.com:6543/postgres?pgbouncer=true";
-
 export const normalizeDatabaseUrl = (rawUrl) => {
-  let url = (rawUrl || '').trim() || SUPABASE_VERIFIED_URL;
+  let url = (rawUrl || '').trim();
+  if (!url) {
+    throw new Error('Missing required environment variable: DATABASE_URL');
+  }
 
   // If URL uses IPv6-only direct host db.<ref>.supabase.co:5432, auto-convert to IPv4 pooler
   const directMatch = url.match(/postgresql:\/\/([^:]+):(.+)@db\.([a-z0-9]+)\.supabase\.co(?::\d+)?\/(.*)/i);
   if (directMatch) {
     const [, user, password, projectRef, rest] = directMatch;
-    const regionMap = {
-      ***REMOVED_PROJECT***: 'us-east-2',
-      bnfjhtaovbrdyagumumx: 'us-west-2'
-    };
-    const region = regionMap[projectRef] || 'us-east-2';
+    const region = process.env.SUPABASE_POOLER_REGION || 'us-east-2';
     const poolerUser = user.includes('.') ? user : `${user}.${projectRef}`;
     const dbName = rest ? rest.split('?')[0] : 'postgres';
     url = `postgresql://${poolerUser}:${password}@aws-0-${region}.pooler.supabase.com:6543/${dbName}?pgbouncer=true`;

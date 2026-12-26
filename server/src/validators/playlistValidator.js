@@ -13,11 +13,15 @@ export const validatePlaylistInput = (req, res, next) => {
 };
 
 export const validateAddTrackInput = (req, res, next) => {
-  const { track } = req.body;
+  const { trackId, track } = req.body || {};
+  const resolvedId = typeof trackId === 'string' && trackId.trim()
+    ? trackId.trim()
+    : (track && typeof track === 'object' && typeof track.id === 'string' ? track.id.trim() : '');
 
-  if (!track || typeof track !== 'object' || !track.id || !track.title) {
-    return res.status(400).json({ error: 'Track details containing ID and title are required' });
+  if (!resolvedId || resolvedId.length > 64) {
+    return res.status(400).json({ error: 'A valid trackId (or track.id) is required' });
   }
 
+  req.body.trackId = resolvedId;
   next();
 };

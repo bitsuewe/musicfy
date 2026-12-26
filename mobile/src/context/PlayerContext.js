@@ -84,6 +84,23 @@ export const PlayerProvider = ({ children }) => {
   const [isNativeReady, setIsNativeReady] = useState(false);
 
   const soundRef = useRef(null);
+  const currentTrackRef = useRef(currentTrack);
+  useEffect(() => { currentTrackRef.current = currentTrack; }, [currentTrack]);
+
+  // Hydrate persisted likes on mount and unload sound on unmount
+  useEffect(() => {
+    AsyncStorage.getItem('musicfy_mobile_liked_ids')
+      .then((raw) => {
+        if (raw) setLikedTrackIds(new Set(JSON.parse(raw)));
+      })
+      .catch(() => {});
+
+    return () => {
+      if (soundRef.current) {
+        soundRef.current.unloadAsync().catch(() => {});
+      }
+    };
+  }, []);
 
   useEffect(() => {
     const initPlayer = async () => {
@@ -153,11 +170,15 @@ export const PlayerProvider = ({ children }) => {
 
     setRecentlyPlayed(prev => [track, ...prev.filter(t => t.id !== track.id)].slice(0, 20));
 
-    // Resolve offline local file first, then direct server stream, then fallback
+    // Resolve offline local file first, then authenticated server stream
     const localUri = await getLocalAudioUri(track.id);
-    const baseUrl = api.defaults.baseURL || 'https://musicfy-thjc.onrender.com/api';
-    const streamUrl = `${baseUrl}/music/stream/${track.id}`;
+    const baseUrl = (api.defaults.baseURL || '').replace(/\/+$/, '');
+    const streamUrl = baseUrl ? `${baseUrl}/music/stream/${encodeURIComponent(track.id)}` : null;
     const audioUrl = localUri || track.audioUrl || streamUrl;
+    if (!audioUrl) return;
+
+    const authToken = !localUri ? await AsyncStorage.getItem('musicfy_token').catch(() => null) : null;
+    const streamHeaders = authToken ? { Authorization: `Bearer ${authToken}` } : undefined;
     const artwork = track.localArtUri || track.thumbnail || 'https://i.ytimg.com/vi/fHI8X4OXluQ/hqdefault.jpg';
 
     // Record listening event for Smart Downloads
@@ -169,6 +190,7 @@ export const PlayerProvider = ({ children }) => {
         await TrackPlayer.add({
           id: String(track.id),
           url: audioUrl,
+          headers: streamHeaders,
           title: track.title || 'Unknown Track',
           artist: track.artistName || 'Musicfy',
           artwork: artwork,
@@ -186,12 +208,14 @@ export const PlayerProvider = ({ children }) => {
         await soundRef.current.unloadAsync();
       }
       const { sound } = await Audio.Sound.createAsync(
-        { uri: audioUrl },
+        streamHeaders ? { uri: audioUrl, headers: streamHeaders } : { uri: audioUrl },
         { shouldPlay: true, staysActiveInBackground: true },
         onPlaybackStatusUpdate
       );
       soundRef.current = sound;
-    } catch (e) {}
+    } catch (e) {
+      console.warn('Expo AV playback error:', e.message);
+    }
   };
 
   const onPlaybackStatusUpdate = (status) => {
@@ -204,7 +228,7 @@ export const PlayerProvider = ({ children }) => {
         setDuration(Math.floor(status.durationMillis / 1000));
       }
       if (status.didJustFinish) {
-        if (currentTrack) recordTrackListening(currentTrack, true);
+        if (currentTrackRef.current) recordTrackListening(currentTrackRef.current, true);
         playNext();
       }
     }
@@ -280,13 +304,15 @@ export const PlayerProvider = ({ children }) => {
   const toggleLike = (track) => {
     if (!track?.id) return;
     const isNowLiked = !likedTrackIds.has(track.id);
-    setLikedTrackIds(prev => {
+    setLikedTrackIds((prev) => {
       const next = new Set(prev);
       if (next.has(track.id)) next.delete(track.id);
       else next.add(track.id);
+      AsyncStorage.setItem('musicfy_mobile_liked_ids', JSON.stringify(Array.from(next))).catch(() => {});
       return next;
     });
     recordTrackLikeStatus(track, isNowLiked);
+    api.post(`/tracks/${encodeURIComponent(track.id)}/like`, { track }).catch(() => {});
   };
 
   const isLiked = (trackId) => likedTrackIds.has(trackId);
@@ -320,8 +346,8 @@ export const PlayerProvider = ({ children }) => {
       playNext,
       playPrev,
       seekTo,
-      setShuffle: () => setShuffle(!shuffle),
-      setRepeatMode: () => setRepeatMode(repeatMode === 'off' ? 'all' : repeatMode === 'all' ? 'one' : 'off'),
+      setShuffle: () => setShuffle((prev) => !prev),
+      setRepeatMode: () => setRepeatMode((prev) => (prev === 'off' ? 'all' : prev === 'all' ? 'one' : 'off')),
       toggleLike,
       isLiked,
       playOfflineQueue

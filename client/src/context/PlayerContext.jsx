@@ -27,7 +27,7 @@ const DEFAULT_TRACK = {
   category: "Synthwave"
 };
 
-const STORAGE_KEY = 'spicify_playback_state';
+const STORAGE_KEY = 'musicfy_playback_state';
 
 const getRecentsKey = (userId) => (userId ? `musicfy_recents_${userId}` : 'musicfy_guest_recents');
 const getLikesKey = (userId) => (userId ? `musicfy_likes_${userId}` : 'musicfy_guest_likes');
@@ -98,6 +98,7 @@ export const PlayerProvider = ({ children }) => {
   const isScrubbingRef = useRef(false);
   const lastSaveTimeRef = useRef(0);
   const lastSeekTimeRef = useRef(0);
+  const initialSeekDoneRef = useRef(false);
 
   // Synchronous references to avoid stale closure in MediaSession and background events
   const currentTrackRef = useRef(currentTrack);
@@ -708,7 +709,7 @@ export const PlayerProvider = ({ children }) => {
 
   const handleTrackEnded = async () => {
     const cur = currentTrackRef.current;
-    if (cur) {
+    if (cur && userRef.current) {
       api.post('/history', {
         trackId: cur.id,
         track: cur,
@@ -1202,6 +1203,8 @@ export const PlayerProvider = ({ children }) => {
   // Global Keyboard Shortcuts (active whenever user is not typing in an input/textarea)
   useEffect(() => {
     const handleKeyDown = (e) => {
+      if (!e || typeof e.key !== 'string') return;
+      const keyLower = e.key.toLowerCase();
       const activeEl = document.activeElement;
       const isInput = activeEl && (
         activeEl.tagName === 'INPUT' ||
@@ -1211,7 +1214,7 @@ export const PlayerProvider = ({ children }) => {
       );
 
       // Focus search bar shortcut: Ctrl+K or '/' key
-      if ((e.key === '/' || ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k')) && !isInput) {
+      if ((e.key === '/' || ((e.ctrlKey || e.metaKey) && keyLower === 'k')) && !isInput) {
         e.preventDefault();
         const searchInput = document.getElementById('musicfy-header-search-input');
         if (searchInput) {
@@ -1231,42 +1234,42 @@ export const PlayerProvider = ({ children }) => {
       }
 
       // Next Track: 'N' key OR Ctrl/Alt + ArrowRight
-      if (e.key.toLowerCase() === 'n' || ((e.ctrlKey || e.altKey) && e.key === 'ArrowRight')) {
+      if (keyLower === 'n' || ((e.ctrlKey || e.altKey) && e.key === 'ArrowRight')) {
         e.preventDefault();
         playNext();
         return;
       }
 
       // Previous Track: 'P' key OR Ctrl/Alt + ArrowLeft
-      if (e.key.toLowerCase() === 'p' || ((e.ctrlKey || e.altKey) && e.key === 'ArrowLeft')) {
+      if (keyLower === 'p' || ((e.ctrlKey || e.altKey) && e.key === 'ArrowLeft')) {
         e.preventDefault();
         playPrev();
         return;
       }
 
       // Seek Forward 5s: ArrowRight (without modifier) or 'L' key
-      if (e.key === 'ArrowRight' || e.key.toLowerCase() === 'l') {
+      if (e.key === 'ArrowRight' || keyLower === 'l') {
         e.preventDefault();
         seekTo(currentTimeRef.current + 5);
         return;
       }
 
       // Seek Backward 5s: ArrowLeft (without modifier) or 'J' key
-      if (e.key === 'ArrowLeft' || e.key.toLowerCase() === 'j') {
+      if (e.key === 'ArrowLeft' || keyLower === 'j') {
         e.preventDefault();
         seekTo(currentTimeRef.current - 5);
         return;
       }
 
       // Mute / Unmute: 'M' key
-      if (e.key.toLowerCase() === 'm') {
+      if (keyLower === 'm') {
         e.preventDefault();
         toggleMute();
         return;
       }
 
       // Repeat toggle: 'R' key
-      if (e.key.toLowerCase() === 'r') {
+      if (keyLower === 'r') {
         e.preventDefault();
         const next = repeatModeRef.current === 'off' ? 'all' : repeatModeRef.current === 'all' ? 'one' : 'off';
         setRepeatMode(next);
@@ -1276,7 +1279,7 @@ export const PlayerProvider = ({ children }) => {
       }
 
       // Shuffle toggle: 'S' key
-      if (e.key.toLowerCase() === 's') {
+      if (keyLower === 's') {
         e.preventDefault();
         const next = !shuffleRef.current;
         setShuffle(next);
@@ -1458,7 +1461,7 @@ export const PlayerProvider = ({ children }) => {
       clearQueue,
       toggleLike,
       isLiked,
-      showToast,
+      likedTrackIds,
       setShowSidePlayer,
       toggleSidePlayer: () => setShowSidePlayer(!showSidePlayer),
       setAutoPlaySimilar: () => setAutoPlaySimilar(!autoPlaySimilar)

@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { Link, useNavigate, useLocation } from 'react-router-dom';
 import { Eye, EyeOff, Music2, AlertCircle } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
+import api from '../services/api';
 
 export default function Login() {
   const { login } = useAuth();
@@ -15,6 +16,23 @@ export default function Login() {
   const [rememberMe, setRememberMe] = useState(true);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+  const [info, setInfo] = useState('');
+
+  const handleForgotPassword = async (e) => {
+    e.preventDefault();
+    setError('');
+    setInfo('');
+    if (!email.trim()) {
+      setError('Enter your email address above first to request a password reset.');
+      return;
+    }
+    try {
+      const res = await api.post('/auth/forgot-password', { email: email.trim() });
+      setInfo(res.data?.message || 'If an account exists for this email, a password reset link has been sent.');
+    } catch (err) {
+      setError('Unable to request password reset right now. Please try again later.');
+    }
+  };
 
   const handleSubmit = async (e) => {
     e.preventDefault();
@@ -22,7 +40,7 @@ export default function Login() {
     setLoading(true);
 
     try {
-      const res = await login(email, password);
+      const res = await login(email, password, rememberMe);
       if (res?.success) {
         navigate(from, { replace: true });
       } else {
@@ -58,11 +76,16 @@ export default function Login() {
           </h1>
         </div>
 
-        {/* Spotify-style Error Banner */}
+        {/* Spotify-style Error / Info Banner */}
         {error && (
           <div className="mb-6 p-3 rounded-lg bg-[#E22134]/15 border border-[#E22134]/40 text-[#F15E6C] text-xs font-semibold flex items-center gap-2.5 animate-shake">
             <AlertCircle className="w-4 h-4 shrink-0 text-[#E22134]" />
             <span>{error}</span>
+          </div>
+        )}
+        {info && (
+          <div className="mb-6 p-3 rounded-lg bg-[#1DB954]/15 border border-[#1DB954]/40 text-[#1ED760] text-xs font-semibold">
+            {info}
           </div>
         )}
 
@@ -135,10 +158,7 @@ export default function Login() {
           <div className="text-center pt-2">
             <a
               href="#forgot"
-              onClick={(e) => {
-                e.preventDefault();
-                alert('If an account exists for this email, a password reset link has been sent.');
-              }}
+              onClick={handleForgotPassword}
               className="text-xs text-white hover:underline font-medium"
             >
               Forgot your password?

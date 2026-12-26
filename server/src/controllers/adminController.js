@@ -1,3 +1,4 @@
+import { logger } from '../utils/logger.js';
 import { prisma } from '../config/db.js';
 
 export const getAdminStats = async (req, res) => {
@@ -30,35 +31,45 @@ export const getAdminStats = async (req, res) => {
         totalLikes,
         totalPlays,
         totalTracks,
-        apiQuotaStatus: "Healthy (Cached & Debounced)",
-        cacheHitRate: "94.2%"
+        apiQuotaStatus: process.env.YOUTUBE_API_KEY?.trim() ? 'YouTube Data API Configured' : 'Fallback Mode (No API Key)',
+        cacheHitRate: 'N/A'
       },
       topTracks: populatedTopTracks
     });
   } catch (err) {
-    console.error('Admin stats error:', err);
+    logger.error('Admin stats error:', err);
     return res.status(500).json({ error: 'Failed to fetch admin stats' });
   }
 };
 
 export const getAdminUsers = async (req, res) => {
   try {
-    const users = await prisma.user.findMany({
+    const limit = Math.min(100, Math.max(1, parseInt(req.query.limit || '50', 10) || 50));
+    const offset = Math.max(0, parseInt(req.query.offset || '0', 10) || 0);
+
+    const dbUsers = await prisma.user.findMany({
       select: {
         id: true,
         username: true,
         email: true,
-        avatarUrl: true,
+        avatar: true,
         role: true,
         createdAt: true,
         _count: { select: { playlists: true, likes: true, history: true } }
       },
-      orderBy: { createdAt: 'desc' }
+      orderBy: { createdAt: 'desc' },
+      take: limit,
+      skip: offset
     });
 
-    return res.json({ users });
+    const users = dbUsers.map((u) => ({
+      ...u,
+      avatarUrl: u.avatar || `https://api.dicebear.com/7.x/bottts/svg?seed=${encodeURIComponent(u.username)}`
+    }));
+
+    return res.json({ users, pagination: { limit, offset } });
   } catch (err) {
-    console.error('Admin users error:', err);
+    logger.error('Admin users error:', err);
     return res.status(500).json({ error: 'Failed to fetch admin users' });
   }
 };

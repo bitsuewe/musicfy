@@ -148,54 +148,63 @@ export const downloadTrackOffline = async (track, isManual = true, onProgress = 
   await ensureStorageDirectories();
 
   const trackId = String(track.id);
-  const audioTargetUri = `${AUDIO_DIR}${trackId}.m4a`;
-  const artTargetUri = `${ART_DIR}${trackId}.jpg`;
+  const safeId = encodeURIComponent(trackId);
+  const audioTargetUri = `${AUDIO_DIR}${trackId.replace(/[^a-zA-Z0-9_-]/g, '_')}.webm`;
+  const artTargetUri = `${ART_DIR}${trackId.replace(/[^a-zA-Z0-9_-]/g, '_')}.jpg`;
 
-  // Server download URL
-  const baseUrl = api.defaults.baseURL || 'https://musicfy-thjc.onrender.com/api';
-  const downloadUrl = `${baseUrl}/music/download/${trackId}`;
-  const fallbackUrl = track.audioUrl || `${baseUrl}/music/stream/${trackId}`;
+  // Use configured API URL with auth headers (no hardcoded prod URL, no fake sample song fallback)
+  const baseUrl = (api.defaults.baseURL || '').replace(/\/+$/, '');
+  if (!baseUrl) {
+    console.warn('API base URL not configured; cannot download track.');
+    return null;
+  }
+  const authToken = await AsyncStorage.getItem('musicfy_token').catch(() => null);
+  const downloadHeaders = authToken ? { Authorization: `Bearer ${authToken}` } : {};
+  const candidateUrls = [
+    `${baseUrl}/music/download/${safeId}`,
+    `${baseUrl}/music/stream/${safeId}`
+  ];
+
+  const isValidAudioDownload = async (res) => {
+    if (!res || !res.uri) return false;
+    if (typeof res.status === 'number' && res.status !== 200) return false;
+    const contentType = String(res.headers?.['content-type'] || res.headers?.['Content-Type'] || '').toLowerCase();
+    if (contentType.includes('json') || contentType.includes('html') || contentType.includes('text/')) return false;
+    const info = await FileSystem.getInfoAsync(res.uri);
+    return Boolean(info.exists && (info.size || 0) > 50000);
+  };
 
   try {
     if (onProgress) progressCallbacks.set(trackId, onProgress);
 
-    // 1. Download audio file
-    let downloadResumable = FileSystem.createDownloadResumable(
-      downloadUrl,
-      audioTargetUri,
-      {},
-      (downloadProgress) => {
-        const progress =
-          downloadProgress.totalBytesWritten /
-          (downloadProgress.totalBytesExpectedToWrite || 3500000);
-        const clamped = Math.min(1.0, Math.max(0, progress));
-        const cb = progressCallbacks.get(trackId);
-        if (cb) cb(clamped);
-      }
-    );
-
-    let downloadResult = await downloadResumable.downloadAsync().catch(async () => {
-      // Fallback 1: Stream endpoint
-      const fallbackDownload = FileSystem.createDownloadResumable(
-        fallbackUrl,
-        audioTargetUri,
-        {},
-        (p) => {
-          const ratio = p.totalBytesWritten / (p.totalBytesExpectedToWrite || 3500000);
-          const cb = progressCallbacks.get(trackId);
-          if (cb) cb(Math.min(1.0, ratio));
+    let downloadResult = null;
+    for (const url of candidateUrls) {
+      try {
+        const resumable = FileSystem.createDownloadResumable(
+          url,
+          audioTargetUri,
+          { headers: downloadHeaders },
+          (downloadProgress) => {
+            const progress =
+              downloadProgress.totalBytesWritten /
+              (downloadProgress.totalBytesExpectedToWrite || 3500000);
+            const cb = progressCallbacks.get(trackId);
+            if (cb) cb(Math.min(1.0, Math.max(0, progress)));
+          }
+        );
+        const res = await resumable.downloadAsync();
+        if (await isValidAudioDownload(res)) {
+          downloadResult = res;
+          break;
         }
-      );
-      return await fallbackDownload.downloadAsync().catch(async () => {
-        // Fallback 2: High reliability sample stream for offline dev & demo
-        const sampleUrl = 'https://www.soundhelix.com/examples/mp3/SoundHelix-Song-1.mp3';
-        const sampleDownload = FileSystem.createDownloadResumable(sampleUrl, audioTargetUri);
-        return await sampleDownload.downloadAsync();
-      });
-    });
+        await FileSystem.deleteAsync(audioTargetUri, { idempotent: true }).catch(() => {});
+      } catch (attemptErr) {
+        await FileSystem.deleteAsync(audioTargetUri, { idempotent: true }).catch(() => {});
+      }
+    }
 
     if (!downloadResult || !downloadResult.uri) {
-      throw new Error('Audio download failed');
+      throw new Error('Authentic audio download failed (unauthorized or unavailable)');
     }
 
     // 2. Download artwork

@@ -9,7 +9,8 @@
     "build": "node scripts/postinstall.js",
     "postinstall": "node scripts/postinstall.js",
     "dev": "node --watch src/index.js",
-    "test": "node --test tests/api.test.js",
+    "test": "node --test tests/security.unit.test.js",
+    "test:integration": "node --test tests/api.test.js",
     "prisma:generate": "node node_modules/prisma/build/index.js generate",
     "prisma:push": "npx prisma db push",
     "prisma:seed": "node src/utils/seed.js"
@@ -26,10 +27,8 @@
     "helmet": "^8.0.0",
     "jsonwebtoken": "^9.0.2",
     "pg": "^8.23.0",
-    "play-dl": "^1.9.7",
     "prisma": "6.3.1",
     "socket.io": "^4.8.1",
     "youtubei.js": "^18.0.0"
-  },
-  "devDependencies": {}
+  }
 }

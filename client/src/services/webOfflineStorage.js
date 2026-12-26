@@ -107,6 +107,17 @@ export const isTrackDownloaded = async (trackId) => {
  */
 const activeObjectUrls = new Map();
 
+export const revokeAllOfflineObjectUrls = () => {
+  for (const url of activeObjectUrls.values()) {
+    try {
+      URL.revokeObjectURL(url);
+    } catch {
+      // Ignore already-revoked URL
+    }
+  }
+  activeObjectUrls.clear();
+};
+
 export const getOfflineAudioUrl = async (trackId) => {
   if (!trackId) return null;
   const tid = String(trackId);
@@ -147,24 +158,32 @@ export const downloadTrackOffline = async (track, isManual = true, onProgress = 
 
   let blob = null;
 
-  // 1. Build endpoint candidate list dynamically with localhost fast-path
+  // 1. Use the configured API base URL with auth credentials (no hardcoded localhost/prod URLs)
   const apiBase = (api.defaults?.baseURL || '').replace(/\/+$/, '');
-  const candidateEndpoints = [
-    `http://localhost:5000/api/music/download/${trackId}`,
-    `${apiBase}/music/download/${trackId}`,
-    `http://127.0.0.1:5000/api/music/download/${trackId}`,
-    `http://localhost:5000/api/music/stream/${trackId}`,
-    `${apiBase}/music/stream/${trackId}`,
-    `https://musicfy-thjc.onrender.com/api/music/download/${trackId}`
-  ];
-  const uniqueEndpoints = [...new Set(candidateEndpoints.filter(Boolean))];
+  const safeTrackId = encodeURIComponent(trackId);
+  const candidateEndpoints = apiBase
+    ? [
+        `${apiBase}/music/download/${safeTrackId}`,
+        `${apiBase}/music/stream/${safeTrackId}`
+      ]
+    : [];
+
+  const token = (() => {
+    try { return localStorage.getItem('musicfy_token'); } catch (e) { return null; }
+  })();
+  const fetchHeaders = token ? { Authorization: `Bearer ${token}` } : {};
 
   if (typeof navigator !== 'undefined' && navigator.onLine) {
-    for (const url of uniqueEndpoints) {
+    for (const url of candidateEndpoints) {
       try {
         const controller = new AbortController();
         const timeoutId = setTimeout(() => controller.abort(), 90000); // 90s for full real audio download
-        const res = await fetch(url, { signal: controller.signal, mode: 'cors' });
+        const res = await fetch(url, {
+          signal: controller.signal,
+          mode: 'cors',
+          credentials: 'include',
+          headers: fetchHeaders
+        });
         clearTimeout(timeoutId);
         if (res.ok) {
           const resBlob = await res.blob();

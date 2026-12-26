@@ -197,7 +197,7 @@ function AppContent() {
               </ProtectedRoute>
             } />
             <Route path="/admin" element={
-              <ProtectedRoute>
+              <ProtectedRoute requireAdmin>
                 <Admin />
               </ProtectedRoute>
             } />

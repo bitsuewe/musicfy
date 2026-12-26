@@ -10,10 +10,11 @@ export const generateRawToken = () => {
   return crypto.randomBytes(32).toString('hex');
 };
 
-export const createSession = async (userId) => {
+export const createSession = async (userId, rememberMe = true) => {
   const rawToken = generateRawToken();
   const tokenHash = hashToken(rawToken);
-  const expiresAt = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000); // 30 Days
+  const ttlMs = rememberMe ? 30 * 24 * 60 * 60 * 1000 : 24 * 60 * 60 * 1000;
+  const expiresAt = new Date(Date.now() + ttlMs);
 
   const session = await prisma.session.create({
     data: {
@@ -25,7 +26,8 @@ export const createSession = async (userId) => {
 
   return {
     session: { id: session.id, userId, expiresAt },
-    rawToken
+    rawToken,
+    maxAge: ttlMs
   };
 };
 

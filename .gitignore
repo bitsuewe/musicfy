@@ -29,9 +29,17 @@ web-build/
 **/ios/Pods/
 **/ios/build/
 
-# Android Binaries
+# Android Binaries & Signing Keys
 *.apk
 *.aab
+*.keystore
+*.jks
+
+# Local Databases
+*.db
+*.db-journal
+*.sqlite
+*.sqlite3
 
 # Standalone Tools
 yt-dlp

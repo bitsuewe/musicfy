@@ -108,8 +108,13 @@ self.addEventListener('fetch', (event) => {
 
   const url = new URL(request.url);
 
-  // Pass through backend APIs and media streaming to IndexedDB & browser audio engine
-  if (url.pathname.startsWith('/api/') || url.pathname.includes('/music/stream/')) {
+  // Pass through backend APIs, cross-origin requests, and media streaming/downloads
+  if (
+    url.origin !== self.location.origin ||
+    url.pathname.startsWith('/api/') ||
+    url.pathname.includes('/music/stream/') ||
+    url.pathname.includes('/music/download/')
+  ) {
     return;
   }
 
@@ -185,19 +190,12 @@ self.addEventListener('fetch', (event) => {
         }
         return networkResponse;
       } catch (err) {
-        // Offline Fallback for non-cached assets to avoid breaking the page
+        // Offline Fallback for non-cached assets — never substitute an unrelated script bundle
         if (request.destination === 'script' || url.pathname.endsWith('.js') || url.pathname.endsWith('.jsx')) {
-          // Check if any matching script exists in cache
-          const cache = await caches.open(CACHE_NAME);
-          const keys = await cache.keys();
-          const jsKey = keys.find((k) => k.url.endsWith('.js') && !k.url.includes('sw.js'));
-          if (jsKey) {
-            const fallbackJs = await cache.match(jsKey);
-            if (fallbackJs) return fallbackJs;
-          }
-          return new Response('/* Musicfy offline script fallback */', {
-            status: 200,
-            headers: { 'Content-Type': 'application/javascript' }
+          return new Response('Offline script unavailable', {
+            status: 503,
+            statusText: 'Offline',
+            headers: { 'Content-Type': 'text/plain' }
           });
         }
 

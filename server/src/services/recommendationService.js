@@ -1,3 +1,4 @@
+import { logger } from '../utils/logger.js';
 import { prisma } from '../config/db.js';
 import { FALLBACK_TRACKS, searchYouTubeTracks, getTrendingTracks } from './youtubeService.js';
 
@@ -89,7 +90,7 @@ export const getPersonalizedRecommendations = async (userId) => {
       topArtists: topArtistNames.slice(0, 5)
     };
   } catch (err) {
-    console.error('Recommendation Service error:', err);
+    logger.error('Recommendation Service error:', err);
     const fallback = await getTrendingTracks().catch(() => FALLBACK_TRACKS);
     return {
       continueListening: fallback.slice(0, 6),

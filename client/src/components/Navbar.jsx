@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { useNavigate, useLocation, useSearchParams } from 'react-router-dom';
 import { Search, Bell, User, LogIn, ChevronLeft, ChevronRight, X, Command } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
@@ -12,6 +12,25 @@ export default function Navbar({ onRequestAuth }) {
   const [query, setQuery] = useState(searchParams.get('q') || '');
   const [notifications, setNotifications] = useState([]);
   const [showNotifications, setShowNotifications] = useState(false);
+  const notifRef = useRef(null);
+
+  useEffect(() => {
+    if (!showNotifications) return;
+    const onOutside = (e) => {
+      if (notifRef.current && !notifRef.current.contains(e.target)) {
+        setShowNotifications(false);
+      }
+    };
+    const onEsc = (e) => {
+      if (e.key === 'Escape') setShowNotifications(false);
+    };
+    document.addEventListener('mousedown', onOutside);
+    document.addEventListener('keydown', onEsc);
+    return () => {
+      document.removeEventListener('mousedown', onOutside);
+      document.removeEventListener('keydown', onEsc);
+    };
+  }, [showNotifications]);
 
   useEffect(() => {
     if (user) {
@@ -113,7 +132,7 @@ export default function Navbar({ onRequestAuth }) {
       {/* Right Controls */}
       <div className="flex items-center gap-2 sm:gap-3 shrink-0">
         {user ? (
-          <div className="relative">
+          <div className="relative" ref={notifRef}>
             <button
               onClick={() => setShowNotifications(!showNotifications)}
               className="p-2 sm:p-2.5 rounded-xl bg-[#111114] border border-[#27272A] text-[#A1A1AA] hover:text-white hover:border-[#10B981] transition-colors relative"
@@ -128,15 +147,40 @@ export default function Navbar({ onRequestAuth }) {
             {/* Notification Popup */}
             {showNotifications && (
               <div className="absolute right-0 mt-3 w-72 sm:w-80 bg-[#111114] border border-[#27272A] rounded-2xl p-4 shadow-2xl z-30">
-                <h4 className="text-xs font-bold uppercase tracking-wider text-[#A1A1AA] mb-3">
-                  Notifications
-                </h4>
+                <div className="flex items-center justify-between mb-3">
+                  <h4 className="text-xs font-bold uppercase tracking-wider text-[#A1A1AA]">
+                    Notifications
+                  </h4>
+                  {notifications.some(n => !n.isRead) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        api.patch('/social/notifications/read-all')
+                          .then(() => setNotifications(prev => prev.map(n => ({ ...n, isRead: true }))))
+                          .catch(() => {});
+                      }}
+                      className="text-[10px] font-semibold text-[#10B981] hover:underline"
+                    >
+                      Mark all read
+                    </button>
+                  )}
+                </div>
                 {notifications.length === 0 ? (
                   <p className="text-xs text-[#A1A1AA]">No new notifications.</p>
                 ) : (
                   <div className="space-y-2 max-h-64 overflow-y-auto">
                     {notifications.map(n => (
-                      <div key={n.id} className="p-2 rounded-xl bg-[#18181C] text-xs text-white">
+                      <div
+                        key={n.id}
+                        onClick={() => {
+                          if (!n.isRead) {
+                            api.patch(`/social/notifications/${encodeURIComponent(n.id)}/read`)
+                              .then(() => setNotifications(prev => prev.map(item => (item.id === n.id ? { ...item, isRead: true } : item))))
+                              .catch(() => {});
+                          }
+                        }}
+                        className={`p-2 rounded-xl text-xs cursor-pointer transition-colors ${n.isRead ? 'bg-[#18181C]/60 text-[#A1A1AA]' : 'bg-[#18181C] text-white border border-[#10B981]/30'}`}
+                      >
                         {n.message}
                       </div>
                     ))}
@@ -153,7 +197,7 @@ export default function Navbar({ onRequestAuth }) {
             className="flex items-center gap-2 px-2.5 sm:px-3 py-1.5 rounded-xl bg-[#111114] border border-[#27272A] hover:border-[#10B981] transition-colors"
           >
             <img
-              src={user.avatarUrl || user.avatar || `https://api.dicebear.com/7.x/bottts/svg?seed=${user.username}`}
+              src={user.avatarUrl || user.avatar || `https://api.dicebear.com/7.x/bottts/svg?seed=${encodeURIComponent(user.username || 'user')}`}
               alt=""
               className="w-5 h-5 sm:w-6 sm:h-6 rounded-full bg-[#18181C] object-cover"
             />

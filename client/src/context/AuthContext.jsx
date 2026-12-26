@@ -1,5 +1,6 @@
 import React, { createContext, useContext, useState, useEffect } from 'react';
 import api from '../services/api';
+import { revokeAllOfflineObjectUrls } from '../services/webOfflineStorage';
 
 const AuthContext = createContext(null);
 
@@ -28,9 +29,6 @@ export const AuthProvider = ({ children }) => {
         setUser(res.data.user);
         try {
           localStorage.setItem('musicfy_user', JSON.stringify(res.data.user));
-          if (res.data.token) {
-            localStorage.setItem('musicfy_token', res.data.token);
-          }
         } catch (e) {}
       } else {
         setUser(null);
@@ -38,8 +36,8 @@ export const AuthProvider = ({ children }) => {
         localStorage.removeItem('musicfy_token');
       }
     } catch (err) {
-      // If unauthorized (401), clear cached user
-      if (err.response?.status === 401) {
+      // Clear cached user on unauthorized/forbidden responses
+      if (err.response?.status === 401 || err.response?.status === 403) {
         setUser(null);
         localStorage.removeItem('musicfy_user');
         localStorage.removeItem('musicfy_token');
@@ -49,8 +47,8 @@ export const AuthProvider = ({ children }) => {
     }
   };
 
-  const login = async (email, password) => {
-    const res = await api.post('/auth/login', { email, password });
+  const login = async (email, password, rememberMe = true) => {
+    const res = await api.post('/auth/login', { email, password, rememberMe });
     if (res.data.success && res.data.user) {
       if (res.data.token) {
         localStorage.setItem('musicfy_token', res.data.token);
@@ -79,6 +77,7 @@ export const AuthProvider = ({ children }) => {
     } catch (err) {
       console.error('Logout error:', err);
     } finally {
+      revokeAllOfflineObjectUrls();
       localStorage.removeItem('musicfy_token');
       localStorage.removeItem('musicfy_user');
       setUser(null);
@@ -91,6 +90,7 @@ export const AuthProvider = ({ children }) => {
     } catch (err) {
       console.error('LogoutAll error:', err);
     } finally {
+      revokeAllOfflineObjectUrls();
       localStorage.removeItem('musicfy_token');
       localStorage.removeItem('musicfy_user');
       setUser(null);

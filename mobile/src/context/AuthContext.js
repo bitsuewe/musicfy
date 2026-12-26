@@ -24,7 +24,12 @@ export const AuthProvider = ({ children }) => {
         await AsyncStorage.setItem('musicfy_user', JSON.stringify(res.data.user));
       }
     } catch (e) {
-      // Fallback guest mode
+      // Clear stale cached auth when session is rejected (401/403)
+      if (e.response?.status === 401 || e.response?.status === 403) {
+        setUser(null);
+        await AsyncStorage.removeItem('musicfy_token');
+        await AsyncStorage.removeItem('musicfy_user');
+      }
     } finally {
       setLoading(false);
     }

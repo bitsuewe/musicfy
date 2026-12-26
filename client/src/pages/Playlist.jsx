@@ -11,7 +11,7 @@ export default function Playlist({ onAddToPlaylist }) {
   const { id } = useParams();
   const { user } = useAuth();
   const navigate = useNavigate();
-  const { playTrack, setShuffle, isLiked } = usePlayer();
+  const { playTrack, setShuffle, showToast } = usePlayer();
   const [playlist, setPlaylist] = useState(null);
   const [loading, setLoading] = useState(true);
 
@@ -19,8 +19,8 @@ export default function Playlist({ onAddToPlaylist }) {
     fetchPlaylist();
 
     const handleUpdate = () => fetchPlaylist();
-    window.addEventListener('spicify_playlists_updated', handleUpdate);
-    return () => window.removeEventListener('spicify_playlists_updated', handleUpdate);
+    window.addEventListener('musicfy_playlists_updated', handleUpdate);
+    return () => window.removeEventListener('musicfy_playlists_updated', handleUpdate);
   }, [id, user]);
 
   const fetchPlaylist = async () => {
@@ -60,9 +60,9 @@ export default function Playlist({ onAddToPlaylist }) {
           found = res.data.playlist;
         } catch (e) {}
 
-        // Fallback to local storage playlist
-        if (!found) {
-          const locals = getLocalPlaylists();
+        // Fallback to user-scoped local storage playlist
+        if (!found && user?.id) {
+          const locals = getLocalPlaylists(user.id);
           found = locals.find(p => p.id === id);
         }
 
@@ -123,7 +123,7 @@ export default function Playlist({ onAddToPlaylist }) {
         tracks: (prev.tracks || []).filter(t => (t.track?.id || t.id) !== trackId)
       }));
     } catch (err) {
-      alert('Failed to remove track');
+      showToast('Failed to remove track.');
     }
   };
 

@@ -2,14 +2,16 @@ import bcrypt from 'bcryptjs';
 import { prisma } from '../config/db.js';
 import { createSession, revokeSession, revokeAllUserSessions, hashToken } from '../services/sessionService.js';
 import { createEmailVerificationToken, verifyEmailToken, createPasswordResetToken, sendMockEmail } from '../services/emailService.js';
+import { extractRawToken } from '../middleware/auth.js';
 import { logger } from '../utils/logger.js';
 
-const COOKIE_NAME = 'spicify_session';
+const COOKIE_NAME = 'musicfy_session';
 const isProd = process.env.NODE_ENV === 'production';
+const configuredSameSite = (process.env.COOKIE_SAME_SITE || '').toLowerCase();
 const COOKIE_OPTIONS = {
   httpOnly: true,
-  secure: isProd,
-  sameSite: isProd ? 'none' : 'lax',
+  secure: process.env.COOKIE_SECURE ? process.env.COOKIE_SECURE === 'true' : isProd,
+  sameSite: ['strict', 'lax', 'none'].includes(configuredSameSite) ? configuredSameSite : (isProd ? 'none' : 'lax'),
   maxAge: 30 * 24 * 60 * 60 * 1000
 };
 
@@ -115,7 +117,7 @@ export const register = async (req, res) => {
     // Create verification token & send email
     try {
       const verificationToken = await createEmailVerificationToken(dbUser.id);
-      sendMockEmail(normalizedEmail, 'Verify your Spicify account', `Click to verify: ${process.env.FRONTEND_URL || 'http://localhost:5173'}/verify-email?token=${verificationToken}`);
+      sendMockEmail(normalizedEmail, 'Verify your Musicfy account', `Click to verify: ${process.env.FRONTEND_URL || 'http://localhost:5173'}/verify-email?token=${verificationToken}`);
     } catch (e) {
       logger.warn('Email verification note:', e.message);
     }
@@ -136,14 +138,14 @@ export const register = async (req, res) => {
     }
     return res.status(500).json({
       success: false,
-      error: { code: 'SERVER_ERROR', message: 'Failed to create account. Please try again.', details: err.message }
+      error: { code: 'SERVER_ERROR', message: 'Failed to create account. Please try again.' }
     });
   }
 };
 
 export const login = async (req, res) => {
   try {
-    const { email, password, emailOrUsername, username, identifier } = req.body;
+    const { email, password, emailOrUsername, username, identifier, rememberMe } = req.body;
     const input = (email || emailOrUsername || username || identifier || '').trim();
 
     if (!input || !password) {
@@ -175,14 +177,11 @@ export const login = async (req, res) => {
       });
     }
 
-    // Bcrypt comparison
+    // Bcrypt comparison (exact password — never silently trim)
     let isMatch = false;
     const hash = user.passwordHash;
-    if (hash && typeof hash === 'string') {
+    if (hash && typeof hash === 'string' && typeof password === 'string') {
       isMatch = await bcrypt.compare(password, hash);
-      if (!isMatch && typeof password === 'string') {
-        isMatch = await bcrypt.compare(password.trim(), hash);
-      }
     }
 
     if (!isMatch) {
@@ -192,9 +191,10 @@ export const login = async (req, res) => {
       });
     }
 
-    // Create session in Supabase
-    const { rawToken } = await createSession(user.id);
-    res.cookie(COOKIE_NAME, rawToken, COOKIE_OPTIONS);
+    // Create session (30 days if rememberMe !== false, else 24 hours)
+    const persist = rememberMe !== false;
+    const { rawToken, maxAge } = await createSession(user.id, persist);
+    res.cookie(COOKIE_NAME, rawToken, { ...COOKIE_OPTIONS, maxAge });
 
     return res.json({
       success: true,
@@ -205,19 +205,21 @@ export const login = async (req, res) => {
     logger.error('Login controller error:', err);
     return res.status(500).json({
       success: false,
-      error: { code: 'SERVER_ERROR', message: 'Login failed. Please try again.', details: err.message }
+      error: { code: 'SERVER_ERROR', message: 'Login failed. Please try again.' }
     });
   }
 };
 
 export const logout = async (req, res) => {
   try {
-    const rawToken = req.cookies?.[COOKIE_NAME] || req.rawToken;
+    const rawToken = extractRawToken(req) || req.rawToken;
     if (rawToken) {
       await revokeSession(rawToken);
     }
-  } catch (err) {}
-  res.clearCookie(COOKIE_NAME);
+  } catch (err) {
+    logger.warn('Logout revoke error:', err.message);
+  }
+  res.clearCookie(COOKIE_NAME, COOKIE_OPTIONS);
   res.clearCookie('token');
   return res.json({ success: true, message: 'Logged out successfully.' });
 };
@@ -227,8 +229,10 @@ export const logoutAll = async (req, res) => {
     if (req.user?.id) {
       await revokeAllUserSessions(req.user.id);
     }
-  } catch (err) {}
-  res.clearCookie(COOKIE_NAME);
+  } catch (err) {
+    logger.warn('LogoutAll revoke error:', err.message);
+  }
+  res.clearCookie(COOKIE_NAME, COOKIE_OPTIONS);
   return res.json({ success: true, message: 'Logged out from all devices.' });
 };
 
@@ -240,10 +244,10 @@ export const getMe = async (req, res) => {
     });
   }
 
+  // Never echo the raw session token back on /auth/me (keeps httpOnly cookies protected from JS/XSS)
   return res.json({
     success: true,
-    user: formatSafeUser(req.user),
-    token: req.rawToken || null
+    user: formatSafeUser(req.user)
   });
 };
 
@@ -270,7 +274,7 @@ export const resendVerification = async (req, res) => {
     if (!req.user) return res.status(401).json({ success: false, error: { code: 'UNAUTHORIZED', message: 'Login required.' } });
 
     const verificationToken = await createEmailVerificationToken(req.user.id);
-    sendMockEmail(req.user.email, 'Verify your Spicify account', `Token: ${verificationToken}`);
+    sendMockEmail(req.user.email, 'Verify your Musicfy account', `Token: ${verificationToken}`);
 
     return res.json({ success: true, message: 'Verification email sent.' });
   } catch (err) {
@@ -280,12 +284,13 @@ export const resendVerification = async (req, res) => {
 
 export const forgotPassword = async (req, res) => {
   try {
-    const { email } = req.body;
-    if (email) {
-      const user = await prisma.user.findUnique({ where: { email: email.toLowerCase() } }).catch(() => null);
+    const { email } = req.body || {};
+    if (typeof email === 'string' && email.trim()) {
+      const normalized = email.trim().toLowerCase();
+      const user = await prisma.user.findUnique({ where: { email: normalized } }).catch(() => null);
       if (user) {
         const resetToken = await createPasswordResetToken(user.id);
-        sendMockEmail(user.email, 'Reset your Spicify password', `Reset Token: ${resetToken}`);
+        await sendMockEmail(user.email, 'Reset your Musicfy password', `Reset Token: ${resetToken}`);
       }
     }
 
@@ -294,22 +299,30 @@ export const forgotPassword = async (req, res) => {
       message: 'If an account exists for this email, a password reset link has been sent.'
     });
   } catch (err) {
+    logger.warn('Forgot password notice:', err.message);
     return res.json({ success: true, message: 'If an account exists for this email, a password reset link has been sent.' });
   }
 };
 
 export const resetPassword = async (req, res) => {
   try {
-    const { token, newPassword } = req.body;
+    const { token, newPassword } = req.body || {};
 
-    if (!token || !newPassword || newPassword.length < 8) {
+    if (!token || typeof token !== 'string' || !token.trim()) {
+      return res.status(400).json({
+        success: false,
+        error: { code: 'INVALID_RESET_TOKEN', message: 'Password reset token is required.' }
+      });
+    }
+
+    if (!newPassword || typeof newPassword !== 'string' || newPassword.length < 8) {
       return res.status(400).json({
         success: false,
         error: { code: 'INVALID_PASSWORD', message: 'New password must be at least 8 characters long.' }
       });
     }
 
-    const tokenHash = hashToken(token);
+    const tokenHash = hashToken(token.trim());
     const resetRecord = await prisma.passwordResetToken.findUnique({ where: { tokenHash } }).catch(() => null);
 
     if (!resetRecord || new Date() > new Date(resetRecord.expiresAt)) {
@@ -320,16 +333,18 @@ export const resetPassword = async (req, res) => {
     }
 
     const passwordHash = await bcrypt.hash(newPassword, BCRYPT_SALT_ROUNDS);
-    await prisma.user.update({
-      where: { id: resetRecord.userId },
-      data: { passwordHash }
-    });
-
-    await prisma.passwordResetToken.delete({ where: { id: resetRecord.id } }).catch(() => {});
-    await revokeAllUserSessions(resetRecord.userId);
+    await prisma.$transaction([
+      prisma.user.update({
+        where: { id: resetRecord.userId },
+        data: { passwordHash }
+      }),
+      prisma.passwordResetToken.delete({ where: { id: resetRecord.id } }),
+      prisma.session.deleteMany({ where: { userId: resetRecord.userId } })
+    ]);
 
     return res.json({ success: true, message: 'Password updated successfully. Please log in again.' });
   } catch (err) {
+    logger.error('Reset password error:', err);
     return res.status(500).json({ success: false, error: { code: 'SERVER_ERROR', message: 'Password reset failed.' } });
   }
 };
@@ -370,6 +385,8 @@ export const changePassword = async (req, res) => {
     });
 
     await revokeAllUserSessions(userId);
+    res.clearCookie(COOKIE_NAME, COOKIE_OPTIONS);
+    res.clearCookie('token');
 
     return res.json({ success: true, message: 'Password changed successfully. Please log in again.' });
   } catch (err) {

@@ -7,16 +7,31 @@ import {
   getAllDownloadedTracks
 } from './offlineStorageService';
 
-const STATS_KEY = 'musicfy_listening_stats_v1';
+const STATS_KEY_PREFIX = 'musicfy_listening_stats_v2_';
 
 let isSyncing = false;
 
+const getCurrentUserId = async () => {
+  try {
+    const raw = await AsyncStorage.getItem('musicfy_user');
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed?.id) return String(parsed.id);
+    }
+  } catch {
+    return null;
+  }
+  return null;
+};
+
 /**
- * Get listening stats dictionary { trackId => { track, playCount, completions, lastPlayedAt, liked } }
+ * Get listening stats dictionary scoped to the currently logged-in user
  */
 export const getListeningStats = async () => {
   try {
-    const raw = await AsyncStorage.getItem(STATS_KEY);
+    const userId = await getCurrentUserId();
+    if (!userId) return {};
+    const raw = await AsyncStorage.getItem(`${STATS_KEY_PREFIX}${userId}`);
     return raw ? JSON.parse(raw) : {};
   } catch (e) {
     return {};
@@ -24,11 +39,13 @@ export const getListeningStats = async () => {
 };
 
 /**
- * Save listening stats
+ * Save listening stats scoped to the currently logged-in user
  */
 const saveListeningStats = async (stats) => {
   try {
-    await AsyncStorage.setItem(STATS_KEY, JSON.stringify(stats));
+    const userId = await getCurrentUserId();
+    if (!userId) return;
+    await AsyncStorage.setItem(`${STATS_KEY_PREFIX}${userId}`, JSON.stringify(stats));
   } catch (e) {}
 };
 
@@ -94,7 +111,7 @@ export const recordTrackLikeStatus = async (track, isLiked) => {
     } else {
       stats[trackId] = {
         track,
-        playCount: 1,
+        playCount: 0,
         completionCount: 0,
         lastPlayedAt: Date.now(),
         liked: !!isLiked
@@ -133,17 +150,30 @@ const triggerSmartSyncDebounced = () => {
 export const syncSmartDownloads = async () => {
   if (isSyncing) return;
 
+  const userId = await getCurrentUserId();
+  if (!userId) return;
+
   const settings = await getOfflineSettings();
   if (!settings.smartDownloadEnabled) return;
 
   isSyncing = true;
   try {
-    const targetLimit = Number(settings.smartDownloadLimit) || 50;
+    const parsedLimit = Number(settings.smartDownloadLimit);
+    const targetLimit = Number.isFinite(parsedLimit) ? Math.max(0, parsedLimit) : 50;
+    if (targetLimit === 0) return;
+
     const stats = await getListeningStats();
     const manifest = await getOfflineManifest();
 
-    // 1. Sort all listened tracks by Affinity Score
-    const rankedCandidates = Object.values(stats)
+    // Only auto-download tracks the user actually engages with
+    const candidates = Object.values(stats).filter((item) => {
+      const plays = Number(item.playCount) || 0;
+      const completions = Number(item.completionCount) || 0;
+      return plays >= 2 || (Boolean(item.liked) && plays >= 1) || completions >= 2;
+    });
+
+    // 1. Sort qualifying tracks by Affinity Score
+    const rankedCandidates = candidates
       .map((item) => ({
         ...item,
         score: calculateAffinityScore(item)
@@ -153,14 +183,17 @@ export const syncSmartDownloads = async () => {
     // 2. Select top N candidates (up to targetLimit)
     const topCandidates = rankedCandidates.slice(0, targetLimit);
 
-    // 3. Download any top candidate not yet in storage
+    // 3. Throttle background downloads (max 2 new tracks per sync cycle)
+    const MAX_NEW_PER_SYNC = 2;
+    let downloadedNow = 0;
     for (const item of topCandidates) {
+      if (downloadedNow >= MAX_NEW_PER_SYNC) break;
       const trackId = item.track.id;
       const existing = manifest[trackId];
 
       if (!existing) {
-        // Automatically download into Smart Cache (isManual = false)
-        await downloadTrackOffline(item.track, false);
+        const saved = await downloadTrackOffline(item.track, false);
+        if (saved) downloadedNow += 1;
       }
     }
 

@@ -13,7 +13,7 @@ const CATEGORIES = [
 ];
 
 const TRENDING_KEYWORDS = ['The Weeknd', 'Synthwave', 'Harry Styles', 'Coldplay', 'Billie Eilish', 'Taylor Swift', 'Lo-Fi Chill'];
-const SEARCH_HISTORY_KEY = 'spicify_search_history';
+const SEARCH_HISTORY_KEY = 'musicfy_search_history';
 
 export default function Discover({ onAddToPlaylist }) {
   const [searchParams, setSearchParams] = useSearchParams();
@@ -66,7 +66,7 @@ export default function Discover({ onAddToPlaylist }) {
 
   const saveSearchQuery = (q) => {
     setSearchHistory((prev) => {
-      const filtered = prev.filter((item) => item.toLowerCase() !== q.toLowerCase());
+      const filtered = prev.filter((item) => typeof item === 'string' && item.toLowerCase() !== String(q || '').toLowerCase());
       const updated = [q, ...filtered].slice(0, 10);
       try {
         localStorage.setItem(SEARCH_HISTORY_KEY, JSON.stringify(updated));

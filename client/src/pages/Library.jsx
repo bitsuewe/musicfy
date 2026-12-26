@@ -54,14 +54,14 @@ export default function Library({ onRequestCreatePlaylist, onAddToPlaylist }) {
     loadOfflineData();
 
     const handleUpdate = () => fetchLibrary();
-    window.addEventListener('spicify_playlists_updated', handleUpdate);
+    window.addEventListener('musicfy_playlists_updated', handleUpdate);
 
     const unsubStorage = subscribeToStorageUpdates(() => {
       loadOfflineData();
     });
 
     return () => {
-      window.removeEventListener('spicify_playlists_updated', handleUpdate);
+      window.removeEventListener('musicfy_playlists_updated', handleUpdate);
       unsubStorage();
     };
   }, [user]);

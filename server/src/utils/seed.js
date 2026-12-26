@@ -1,12 +1,17 @@
+import crypto from 'crypto';
 import { prisma } from '../config/db.js';
 import bcrypt from 'bcryptjs';
 import { FALLBACK_TRACKS } from '../services/youtubeService.js';
 
 export async function seed() {
+  if (process.env.NODE_ENV === 'production' && process.env.ALLOW_DESTRUCTIVE_SEED !== 'true') {
+    throw new Error('Refusing to run destructive seed in production without ALLOW_DESTRUCTIVE_SEED=true.');
+  }
+
   console.log('🌱 Seeding Musicfy Database...');
 
   try {
-    // Clean old records
+    // Clean old records (development / explicit seed only)
     await prisma.notification.deleteMany().catch(() => {});
     await prisma.follow.deleteMany().catch(() => {});
     await prisma.listeningHistory.deleteMany().catch(() => {});
@@ -17,15 +22,23 @@ export async function seed() {
     await prisma.track.deleteMany().catch(() => {});
     await prisma.user.deleteMany().catch(() => {});
 
-    // Spotify Production Standard: 12 Salt Rounds for Bcrypt
-    const passwordHash = await bcrypt.hash('musicfy123', 12);
+    const adminPassword = process.env.SEED_ADMIN_PASSWORD || crypto.randomBytes(16).toString('hex');
+    const demoPassword = process.env.SEED_DEMO_PASSWORD || crypto.randomBytes(16).toString('hex');
+    if (!process.env.SEED_ADMIN_PASSWORD) {
+      console.log('Generated ephemeral seed admin password (set SEED_ADMIN_PASSWORD to override).');
+    }
+
+    const [adminPasswordHash, demoPasswordHash] = await Promise.all([
+      bcrypt.hash(adminPassword, 12),
+      bcrypt.hash(demoPassword, 12)
+    ]);
 
     // 1. Create Users
-    const admin = await prisma.user.create({
+    await prisma.user.create({
       data: {
         username: 'MusicfyAdmin',
         email: 'admin@musicfy.com',
-        passwordHash,
+        passwordHash: adminPasswordHash,
         role: 'ADMIN',
         avatar: 'https://api.dicebear.com/7.x/bottts/svg?seed=MusicfyAdmin',
         bio: 'Musicfy System Administrator & Music Curator.'
@@ -36,7 +49,7 @@ export async function seed() {
       data: {
         username: 'Alex',
         email: 'alex@musicfy.com',
-        passwordHash,
+        passwordHash: demoPasswordHash,
         role: 'USER',
         avatar: 'https://api.dicebear.com/7.x/bottts/svg?seed=Alex',
         bio: 'Synthwave & late night drive music enthusiast.'
@@ -47,7 +60,7 @@ export async function seed() {
       data: {
         username: 'Sam',
         email: 'sam@musicfy.com',
-        passwordHash,
+        passwordHash: demoPasswordHash,
         role: 'USER',
         avatar: 'https://api.dicebear.com/7.x/bottts/svg?seed=Sam',
         bio: 'Lo-Fi beats and ambient focus listener.'
