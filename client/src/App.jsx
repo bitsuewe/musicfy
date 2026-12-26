@@ -33,7 +33,7 @@ import { usePlayer } from './context/PlayerContext';
 
 function AppContent() {
   const { user } = useAuth();
-  const { toastMessage } = usePlayer();
+  const { toastMessage, showSidePlayer, setShowSidePlayer } = usePlayer();
   const [showCreatePlaylistModal, setShowCreatePlaylistModal] = useState(false);
   const [showAuthModal, setShowAuthModal] = useState(false);
   const [targetTrackForPlaylist, setTargetTrackForPlaylist] = useState(null);
@@ -41,6 +41,56 @@ function AppContent() {
   const [authWarningBanner, setAuthWarningBanner] = useState(null);
   const navigate = useNavigate();
   const location = useLocation();
+
+  // Expose synchronous back handler for Android hardware/gesture Back button
+  useEffect(() => {
+    window.__musicfyHandleBack = () => {
+      if (showCreatePlaylistModal) {
+        setShowCreatePlaylistModal(false);
+        return 'handled';
+      }
+      if (showAuthModal) {
+        setShowAuthModal(false);
+        return 'handled';
+      }
+      if (targetTrackForPlaylist) {
+        setTargetTrackForPlaylist(null);
+        return 'handled';
+      }
+      if (showSidePlayer) {
+        setShowSidePlayer(false);
+        return 'handled';
+      }
+
+      const idx = window.history.state && typeof window.history.state.idx === 'number'
+        ? window.history.state.idx
+        : 0;
+      const isRoot = (location.pathname === '/' || location.pathname === '') && !location.search;
+
+      if (idx > 0) {
+        navigate(-1);
+        return 'handled';
+      }
+      if (!isRoot) {
+        navigate('/', { replace: true });
+        return 'handled';
+      }
+      return 'exit';
+    };
+
+    return () => {
+      delete window.__musicfyHandleBack;
+    };
+  }, [
+    showCreatePlaylistModal,
+    showAuthModal,
+    targetTrackForPlaylist,
+    showSidePlayer,
+    setShowSidePlayer,
+    location.pathname,
+    location.search,
+    navigate
+  ]);
 
   useEffect(() => {
     if (location.state?.authWarning || location.state?.from?.pathname === '/library') {

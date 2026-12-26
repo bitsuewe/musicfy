@@ -1,5 +1,5 @@
-import React, { useState, useEffect } from 'react';
-import { Download, CheckCircle2, Loader2 } from 'lucide-react';
+import React, { useState, useEffect, useRef } from 'react';
+import { Download, CheckCircle2, Loader2, Trash2 } from 'lucide-react';
 import { usePlayer } from '../context/PlayerContext';
 import { useAuth } from '../context/AuthContext';
 import {
@@ -18,6 +18,8 @@ export default function DownloadButton({
 }) {
   const [isDownloaded, setIsDownloaded] = useState(false);
   const [isDownloading, setIsDownloading] = useState(false);
+  const [confirmRemove, setConfirmRemove] = useState(false);
+  const confirmTimerRef = useRef(null);
   const { user } = useAuth();
   const player = usePlayer();
   const showToast = player?.showToast || console.log;
@@ -37,6 +39,7 @@ export default function DownloadButton({
     return () => {
       mounted = false;
       unsub();
+      if (confirmTimerRef.current) clearTimeout(confirmTimerRef.current);
     };
   }, [trackId]);
 
@@ -49,28 +52,38 @@ export default function DownloadButton({
       return;
     }
 
+    const trackTitle = (track?.title || track?.name || 'this track').trim() || 'this track';
+
     if (isDownloaded) {
-      if (window.confirm(`Remove "${track.title || 'this track'}" from offline downloads?`)) {
-        await removeTrackDownload(trackId);
-        setIsDownloaded(false);
-        showToast(`Removed "${track.title || 'track'}" from offline downloads`);
+      if (!confirmRemove) {
+        setConfirmRemove(true);
+        showToast('Tap again to remove from offline downloads');
+        if (confirmTimerRef.current) clearTimeout(confirmTimerRef.current);
+        confirmTimerRef.current = setTimeout(() => setConfirmRemove(false), 3000);
+        return;
       }
+      if (confirmTimerRef.current) clearTimeout(confirmTimerRef.current);
+      setConfirmRemove(false);
+      await removeTrackDownload(trackId);
+      setIsDownloaded(false);
+      showToast(`Removed "${trackTitle}" from offline downloads`);
       return;
     }
 
     if (isDownloading) return;
 
-    const trackTitle = (track?.title || track?.name || 'this track').trim() || 'this track';
-
+    let failureReason = null;
     try {
       setIsDownloading(true);
-      const success = await downloadTrackOffline(track, true);
+      const success = await downloadTrackOffline(track, true, null, (reason) => {
+        failureReason = reason;
+      });
       if (success) {
         setIsDownloaded(true);
         showToast(`Downloaded "${trackTitle}"! Ready offline.`);
         if (onComplete) onComplete();
       } else {
-        showToast(`Could not complete download for "${trackTitle}"`);
+        showToast(failureReason || `Could not complete download for "${trackTitle}"`);
       }
     } catch (err) {
       console.warn('Download error:', err);
@@ -98,9 +111,20 @@ export default function DownloadButton({
       type="button"
       onClick={handleToggle}
       className={`p-1.5 rounded-full hover:bg-white/10 transition-all active:scale-90 flex items-center justify-center ${className}`}
-      title={isDownloaded ? 'Downloaded (Tap to remove)' : 'Download for offline playback'}
+      title={
+        confirmRemove
+          ? 'Tap again to remove offline download'
+          : isDownloaded
+            ? 'Downloaded (Tap to remove)'
+            : 'Download for offline playback'
+      }
     >
-      {isDownloaded ? (
+      {confirmRemove ? (
+        <Trash2
+          className={`text-red-400 transition-transform ${iconClassName}`}
+          style={{ width: size, height: size }}
+        />
+      ) : isDownloaded ? (
         <CheckCircle2
           className={`text-[#10B981] fill-[#10B981]/20 transition-transform ${iconClassName}`}
           style={{ width: size, height: size }}

@@ -94,7 +94,7 @@ export const PlayerProvider = ({ children }) => {
   const progressIntervalRef = useRef(null);
   const userInitiatedPauseRef = useRef(false);
   const isChangingTrackRef = useRef(false);
-  const activeEngineRef = useRef('youtube'); // 'audio' | 'youtube'
+  const activeEngineRef = useRef('youtube'); // 'native' | 'audio' | 'youtube'
   const isScrubbingRef = useRef(false);
   const lastSaveTimeRef = useRef(0);
   const lastSeekTimeRef = useRef(0);
@@ -102,6 +102,7 @@ export const PlayerProvider = ({ children }) => {
   const playRequestIdRef = useRef(0);
   const streamExpiresAtRef = useRef(0);
   const activeAudioIsRemoteRef = useRef(false);
+  const startYouTubeFallbackRef = useRef(null);
 
   // Synchronous references to avoid stale closure in MediaSession and background events
   const currentTrackRef = useRef(currentTrack);
@@ -388,8 +389,10 @@ export const PlayerProvider = ({ children }) => {
   // (Consolidated visibilitychange listener is defined alongside page lifecycle events below)
 
   // Media Session & Native Android Foreground Notification Sync
+  // Skip ACTION_UPDATE when native MediaPlayer owns playback (it updates metadata/progress/state directly in Java)
   const syncNativeNotification = useCallback((track, playing, pos = currentTimeRef.current, dur = durationRef.current) => {
     if (!Capacitor.isNativePlatform() || !track) return;
+    if (activeEngineRef.current === 'native') return;
     try {
       NativeAudio.updateTrackInfo({
         title: track.title || 'Musicfy',
@@ -670,6 +673,9 @@ export const PlayerProvider = ({ children }) => {
     if (playerRef.current && playerRef.current.pauseVideo) {
       try { playerRef.current.pauseVideo(); } catch (e) {}
     }
+    if (activeEngineRef.current === 'native' && Capacitor.isNativePlatform() && !skipNativeSync) {
+      NativeAudio.pauseNative().catch(() => {});
+    }
     isPlayingRef.current = false;
     setIsPlaying(false);
     stopKeepAliveAudio();
@@ -687,6 +693,8 @@ export const PlayerProvider = ({ children }) => {
     progressIntervalRef.current = setInterval(() => {
       if (isScrubbingRef.current) return;
       if (Date.now() - lastSeekTimeRef.current < 1000) return;
+      // Native MediaPlayer pushes progress events directly from MusicPlaybackService
+      if (activeEngineRef.current === 'native') return;
 
       let time = 0;
       const audioEl = typeof document !== 'undefined' ? document.getElementById('musicfy-offline-audio') : null;
@@ -879,9 +887,14 @@ export const PlayerProvider = ({ children }) => {
 
     const startYouTubeFallback = (audioEl, resumeSec = startTime) => {
       if (requestId !== playRequestIdRef.current) return;
+      const wasNative = activeEngineRef.current === 'native';
       activeEngineRef.current = 'youtube';
       activeAudioIsRemoteRef.current = false;
       streamExpiresAtRef.current = 0;
+
+      if (wasNative && Capacitor.isNativePlatform()) {
+        NativeAudio.stopNative().catch(() => {});
+      }
 
       if (audioEl) {
         try {
@@ -899,6 +912,7 @@ export const PlayerProvider = ({ children }) => {
             startSeconds: resumeSec || 0
           });
           setIsPlaying(true);
+          updateMediaSessionPlaybackState(true);
           startProgressTimer();
 
           // Resilient fallback to clear isChangingTrackRef once YouTube iframe buffers
@@ -918,12 +932,21 @@ export const PlayerProvider = ({ children }) => {
         isChangingTrackRef.current = false;
       }
     };
+    startYouTubeFallbackRef.current = (resumeSec) => {
+      const audioEl = typeof document !== 'undefined' ? document.getElementById('musicfy-offline-audio') : null;
+      startYouTubeFallback(audioEl, resumeSec);
+    };
 
     const startDirectAudio = (audioEl, src, resumeSec, isRemote, expiresAtMs = 0) => {
       if (!audioEl || requestId !== playRequestIdRef.current) return;
+      const wasNative = activeEngineRef.current === 'native';
       activeEngineRef.current = 'audio';
       activeAudioIsRemoteRef.current = isRemote;
       streamExpiresAtRef.current = expiresAtMs;
+
+      if (wasNative && Capacitor.isNativePlatform()) {
+        NativeAudio.stopNative().catch(() => {});
+      }
 
       if (playerRef.current && playerRef.current.pauseVideo) {
         try { playerRef.current.pauseVideo(); } catch (e) {}
@@ -1009,16 +1032,53 @@ export const PlayerProvider = ({ children }) => {
         return;
       }
 
-      // 2. Signed-in online track via short-lived HMAC-signed <audio> stream (keeps playing with screen off!)
-      if (userRef.current && audioEl && (typeof navigator === 'undefined' || navigator.onLine)) {
+      // 2. Signed-in online track via short-lived HMAC-signed stream
+      //    On native Android APK, play via native MediaPlayer inside MusicPlaybackService
+      //    so audio keeps playing with the screen off & across other apps!
+      if (userRef.current && (typeof navigator === 'undefined' || navigator.onLine)) {
         try {
           const res = await api.post(`/music/stream-url/${encodeURIComponent(track.id)}`);
           if (requestId !== playRequestIdRef.current) return;
           const signedUrl = res.data?.url;
           const expiresAtMs = res.data?.expiresAt ? Date.parse(res.data.expiresAt) : Date.now() + 10 * 60 * 1000;
           if (signedUrl && typeof signedUrl === 'string' && signedUrl.startsWith('http')) {
-            startDirectAudio(audioEl, signedUrl, startTime, true, expiresAtMs);
-            return;
+            if (Capacitor.isNativePlatform()) {
+              activeEngineRef.current = 'native';
+              activeAudioIsRemoteRef.current = true;
+              streamExpiresAtRef.current = expiresAtMs;
+              isChangingTrackRef.current = false;
+
+              if (audioEl) {
+                try {
+                  audioEl.onerror = null;
+                  audioEl.pause();
+                  audioEl.removeAttribute('src');
+                  audioEl.load();
+                } catch (e) {}
+              }
+              if (playerRef.current && playerRef.current.pauseVideo) {
+                try { playerRef.current.pauseVideo(); } catch (e) {}
+              }
+
+              try {
+                await NativeAudio.playUrl({
+                  url: signedUrl,
+                  title: track.title || 'Musicfy',
+                  artist: track.artistName || 'Playing Music',
+                  artwork: track.thumbnail || 'https://i.ytimg.com/vi/fHI8X4OXluQ/hqdefault.jpg',
+                  position: Math.max(0, Math.round(startTime || 0)),
+                  duration: Math.max(0, Math.round(track.durationSec || 200)),
+                  volume: Math.max(0, Math.min(1, (isMuted ? 0 : volume) / 100))
+                });
+                return;
+              } catch (nativeErr) {
+                console.warn('Native MediaPlayer playUrl failed, falling back:', nativeErr);
+                if (requestId !== playRequestIdRef.current) return;
+              }
+            } else if (audioEl) {
+              startDirectAudio(audioEl, signedUrl, startTime, true, expiresAtMs);
+              return;
+            }
           }
         } catch (err) {
           // Fall through cleanly to YouTube IFrame engine
@@ -1034,6 +1094,9 @@ export const PlayerProvider = ({ children }) => {
     const audioEl = typeof document !== 'undefined' ? document.getElementById('musicfy-offline-audio') : null;
     if (isPlaying) {
       userInitiatedPauseRef.current = true;
+      if (activeEngineRef.current === 'native' && Capacitor.isNativePlatform()) {
+        NativeAudio.pauseNative().catch(() => {});
+      }
       if (activeEngineRef.current === 'audio' && audioEl && !audioEl.paused) {
         audioEl.pause();
       }
@@ -1052,9 +1115,9 @@ export const PlayerProvider = ({ children }) => {
         seekTo(0);
       }
 
-      // If resuming a remote signed <audio> URL that has expired (or is within 30s of expiry), mint a fresh one
+      // If resuming a remote signed URL that has expired (or is within 30s of expiry), mint a fresh one
       if (
-        activeEngineRef.current === 'audio' &&
+        (activeEngineRef.current === 'audio' || activeEngineRef.current === 'native') &&
         activeAudioIsRemoteRef.current &&
         streamExpiresAtRef.current > 0 &&
         Date.now() > streamExpiresAtRef.current - 30000 &&
@@ -1073,7 +1136,9 @@ export const PlayerProvider = ({ children }) => {
       updateMediaSessionPlaybackState(true);
       setIsPlaying(true);
 
-      if (activeEngineRef.current === 'audio' && audioEl && audioEl.src) {
+      if (activeEngineRef.current === 'native' && Capacitor.isNativePlatform()) {
+        NativeAudio.resumeNative().catch(() => {});
+      } else if (activeEngineRef.current === 'audio' && audioEl && audioEl.src) {
         audioEl.play().catch(() => {});
       } else if (playerRef.current && playerRef.current.playVideo) {
         try { playerRef.current.playVideo(); } catch (e) {}
@@ -1147,7 +1212,9 @@ export const PlayerProvider = ({ children }) => {
 
     const audioEl = typeof document !== 'undefined' ? document.getElementById('musicfy-offline-audio') : null;
 
-    if (activeEngineRef.current === 'audio' && audioEl && audioEl.src) {
+    if (activeEngineRef.current === 'native' && Capacitor.isNativePlatform()) {
+      NativeAudio.seekNative({ position: sec }).catch(() => {});
+    } else if (activeEngineRef.current === 'audio' && audioEl && audioEl.src) {
       try {
         audioEl.currentTime = sec;
         if (isPlayingRef.current && audioEl.paused) {
@@ -1173,6 +1240,9 @@ export const PlayerProvider = ({ children }) => {
     saveState({ volume: val });
     const audioEl = typeof document !== 'undefined' ? document.getElementById('musicfy-offline-audio') : null;
     if (audioEl) audioEl.volume = val / 100;
+    if (Capacitor.isNativePlatform()) {
+      NativeAudio.setNativeVolume({ volume: Math.max(0, Math.min(1, val / 100)) }).catch(() => {});
+    }
 
     if (playerRef.current && playerRef.current.setVolume) {
       playerRef.current.setVolume(val);
@@ -1186,6 +1256,9 @@ export const PlayerProvider = ({ children }) => {
     setIsMuted(nextMuted);
     const audioEl = typeof document !== 'undefined' ? document.getElementById('musicfy-offline-audio') : null;
     if (audioEl) audioEl.muted = nextMuted;
+    if (Capacitor.isNativePlatform()) {
+      NativeAudio.setNativeVolume({ volume: nextMuted ? 0 : Math.max(0, Math.min(1, volume / 100)) }).catch(() => {});
+    }
 
     if (!playerRef.current) return;
     if (nextMuted) {
@@ -1202,12 +1275,17 @@ export const PlayerProvider = ({ children }) => {
     const handlers = [
       ['play', () => {
         userInitiatedPauseRef.current = false;
-        const audioEl = document.getElementById('musicfy-offline-audio');
-        if (audioEl && audioEl.src) {
-          audioEl.play().catch(() => {});
-        } else if (playerRef.current && playerRef.current.playVideo) {
-          playerRef.current.playVideo();
+        if (activeEngineRef.current === 'native' && Capacitor.isNativePlatform()) {
+          NativeAudio.resumeNative().catch(() => {});
+        } else {
+          const audioEl = document.getElementById('musicfy-offline-audio');
+          if (audioEl && audioEl.src) {
+            audioEl.play().catch(() => {});
+          } else if (playerRef.current && playerRef.current.playVideo) {
+            playerRef.current.playVideo();
+          }
         }
+        isPlayingRef.current = true;
         setIsPlaying(true);
         startKeepAliveAudio();
         updateMediaSessionPlaybackState(true);
@@ -1254,6 +1332,9 @@ export const PlayerProvider = ({ children }) => {
   // Unified Page Visibility & Lifecycle Event Handling (Guarantees zero dual audio playback across tabs/apps)
   useEffect(() => {
     const handleVisibilityChange = () => {
+      // Native MediaPlayer runs in MusicPlaybackService independently of WebView visibility
+      if (activeEngineRef.current === 'native') return;
+
       if (document.hidden) {
         // App went to background (user switched apps or minimized window)
         if (isPlayingRef.current && !userInitiatedPauseRef.current && !isChangingTrackRef.current) {
@@ -1412,41 +1493,115 @@ export const PlayerProvider = ({ children }) => {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [togglePlay, playNext, playPrev, seekTo, toggleMute, saveState]);
 
-  // Native Android Media Notification & Lock Screen Action Listener
-  // Keep latest handlers in a ref so the native listener is registered only once (prevents dropped taps)
+  // Native Android Media Notification, Lock Screen & MediaPlayer Event Listeners
+  // Keep latest handlers in a ref so listeners are registered only once (prevents dropped events)
   const nativeHandlersRef = useRef({});
-  nativeHandlersRef.current = { togglePlay, pauseTrack, playNext, playPrev, seekTo };
+  nativeHandlersRef.current = { togglePlay, pauseTrack, playNext, playPrev, seekTo, handleTrackEnded, saveState };
 
   useEffect(() => {
     if (!Capacitor.isNativePlatform()) return;
 
-    let listenerHandle = null;
-    try {
-      NativeAudio.addListener('mediaAction', (data) => {
-        if (!data || !data.action) return;
-        const h = nativeHandlersRef.current;
-        if (data.action === 'play') {
-          if (!isPlayingRef.current) h.togglePlay();
-        } else if (data.action === 'pause') {
-          if (isPlayingRef.current) h.pauseTrack();
-        } else if (data.action === 'stop') {
-          h.pauseTrack(true);
-        } else if (data.action === 'next') {
-          h.playNext();
-        } else if (data.action === 'prev') {
-          h.playPrev();
-        } else if (data.action === 'seek' && typeof data.position === 'number') {
-          h.seekTo(data.position);
+    const handles = [];
+    let active = true;
+
+    const attach = (eventName, cb) => {
+      try {
+        NativeAudio.addListener(eventName, cb).then((handle) => {
+          if (active) {
+            handles.push(handle);
+          } else if (handle && handle.remove) {
+            handle.remove();
+          }
+        }).catch(() => {});
+      } catch (e) {}
+    };
+
+    attach('mediaAction', (data) => {
+      if (!data || !data.action) return;
+      const h = nativeHandlersRef.current;
+      if (data.action === 'play') {
+        if (!isPlayingRef.current) h.togglePlay();
+      } else if (data.action === 'pause') {
+        if (isPlayingRef.current) h.pauseTrack();
+      } else if (data.action === 'stop') {
+        h.pauseTrack(true);
+      } else if (data.action === 'next') {
+        h.playNext();
+      } else if (data.action === 'prev') {
+        h.playPrev();
+      } else if (data.action === 'seek' && typeof data.position === 'number') {
+        h.seekTo(data.position);
+      }
+    });
+
+    attach('nativeProgress', (data) => {
+      if (activeEngineRef.current !== 'native' || !data) return;
+      if (isScrubbingRef.current || Date.now() - lastSeekTimeRef.current < 1000) return;
+
+      if (typeof data.duration === 'number' && data.duration > 0) {
+        setDuration(data.duration);
+        durationRef.current = data.duration;
+      }
+      if (typeof data.position === 'number') {
+        const pos = Math.max(0, Math.round(data.position));
+        setCurrentTime(pos);
+        currentTimeRef.current = pos;
+
+        const now = Date.now();
+        if (now - lastSaveTimeRef.current > 4000) {
+          lastSaveTimeRef.current = now;
+          nativeHandlersRef.current.saveState({ currentTime: pos });
         }
-      }).then(handle => {
-        listenerHandle = handle;
-      }).catch(() => {});
-    } catch (e) {}
+      }
+    });
+
+    attach('nativeState', (data) => {
+      if (!data || !data.state) return;
+      const h = nativeHandlersRef.current;
+
+      if (typeof data.duration === 'number' && data.duration > 0) {
+        setDuration(data.duration);
+        durationRef.current = data.duration;
+      }
+      if (typeof data.position === 'number' && !isScrubbingRef.current) {
+        const pos = Math.max(0, Math.round(data.position));
+        setCurrentTime(pos);
+        currentTimeRef.current = pos;
+      }
+
+      if (data.state === 'playing') {
+        isChangingTrackRef.current = false;
+        userInitiatedPauseRef.current = false;
+        isPlayingRef.current = true;
+        setIsPlaying(true);
+      } else if (data.state === 'paused') {
+        isPlayingRef.current = false;
+        setIsPlaying(false);
+        h.saveState();
+      } else if (data.state === 'ended') {
+        if (activeEngineRef.current !== 'native') return;
+        isPlayingRef.current = false;
+        setIsPlaying(false);
+        if (currentTrackRef.current) {
+          recordWebTrackListening(currentTrackRef.current, true);
+        }
+        h.handleTrackEnded();
+      } else if (data.state === 'error') {
+        if (activeEngineRef.current !== 'native') return;
+        console.warn('Native MediaPlayer error, falling back to YouTube:', data.detail || 'unknown');
+        if (typeof startYouTubeFallbackRef.current === 'function') {
+          startYouTubeFallbackRef.current(currentTimeRef.current || 0);
+        }
+      }
+    });
 
     return () => {
-      if (listenerHandle && listenerHandle.remove) {
-        listenerHandle.remove();
-      }
+      active = false;
+      handles.forEach((handle) => {
+        if (handle && handle.remove) {
+          try { handle.remove(); } catch (e) {}
+        }
+      });
     };
   }, []);
 

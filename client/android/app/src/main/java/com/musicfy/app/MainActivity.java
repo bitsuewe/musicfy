@@ -43,28 +43,41 @@ public class MainActivity extends BridgeActivity {
         // Physically inset the WebView wrapper below the status bar/notch and above the gesture bar
         applySystemBarInsets();
 
-        // Handle Android hardware/gesture Back button: navigate back inside the app before exiting
+        // Handle Android hardware/gesture Back button via React Router history & overlays before minimizing
         getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
             @Override
             public void handleOnBackPressed() {
                 WebView webView = (getBridge() != null) ? getBridge().getWebView() : null;
-                if (webView != null && webView.canGoBack()) {
-                    String currentUrl = webView.getUrl();
-                    boolean isRoot = currentUrl != null && (
-                            currentUrl.equals("https://localhost/") ||
-                            currentUrl.equals("https://localhost") ||
-                            currentUrl.equals("http://localhost/") ||
-                            currentUrl.equals("http://localhost")
-                    );
-                    if (!isRoot) {
-                        webView.goBack();
+                if (webView == null) {
+                    moveTaskToBack(true);
+                    return;
+                }
+
+                String js = "(function(){try{" +
+                        "if(typeof window.__musicfyHandleBack==='function'){return window.__musicfyHandleBack();}" +
+                        "var st=window.history.state;" +
+                        "var path=window.location.pathname||'/';" +
+                        "var isRoot=(path==='/'||path==='')&&!window.location.search;" +
+                        "if((st&&typeof st.idx==='number'&&st.idx>0)||(!isRoot&&window.history.length>1)){window.history.back();return 'handled';}" +
+                        "return isRoot?'exit':'handled';" +
+                        "}catch(e){return 'fallback';}})()";
+
+                webView.evaluateJavascript(js, value -> {
+                    String result = (value != null) ? value.replace("\"", "").trim() : "fallback";
+                    if ("handled".equals(result)) {
                         return;
                     }
-                }
-                // At root screen: allow Android to close/minimize the app normally
-                setEnabled(false);
-                getOnBackPressedDispatcher().onBackPressed();
-                setEnabled(true);
+                    if ("exit".equals(result)) {
+                        // Minimize like Home button so background audio & Activity state survive
+                        moveTaskToBack(true);
+                        return;
+                    }
+                    if (webView.canGoBack()) {
+                        webView.goBack();
+                    } else {
+                        moveTaskToBack(true);
+                    }
+                });
             }
         });
 

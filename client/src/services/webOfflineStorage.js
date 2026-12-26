@@ -60,9 +60,12 @@ const notifyListeners = () => {
 };
 
 /**
- * Automatically purge legacy synthetic placeholder audio blobs (< 200KB or audio/wav)
+ * Automatically purge legacy synthetic placeholder audio blobs (< 50KB or audio/wav)
  * from IndexedDB so user only plays genuine audio files.
+ * Kept aligned with the 50KB download validation threshold so short valid tracks are never deleted.
  */
+const MIN_VALID_AUDIO_BYTES = 50000;
+
 export const purgeLegacyDummyAudio = async (passedDb = null) => {
   try {
     const db = passedDb || await openDB();
@@ -75,7 +78,7 @@ export const purgeLegacyDummyAudio = async (passedDb = null) => {
 
     for (const record of audioRecords) {
       const isWav = record.type === 'audio/wav' || record.blob?.type === 'audio/wav';
-      const isTooSmall = (record.size || record.blob?.size || 0) < 200000;
+      const isTooSmall = (record.size || record.blob?.size || 0) < MIN_VALID_AUDIO_BYTES;
       if (isWav || isTooSmall) {
         await removeTrackDownload(record.id);
       }
@@ -84,18 +87,23 @@ export const purgeLegacyDummyAudio = async (passedDb = null) => {
 };
 
 /**
- * Check if a track is downloaded in IndexedDB
+ * Check if a track is downloaded in IndexedDB (verifies both manifest & actual audio blob exist)
  */
 export const isTrackDownloaded = async (trackId) => {
   if (!trackId) return false;
+  const tid = String(trackId);
   try {
     const db = await openDB();
     return new Promise((resolve) => {
-      const tx = db.transaction(['manifest'], 'readonly');
-      const store = tx.objectStore('manifest');
-      const req = store.get(String(trackId));
-      req.onsuccess = () => resolve(!!req.result);
-      req.onerror = () => resolve(false);
+      const tx = db.transaction(['manifest', 'audio'], 'readonly');
+      let hasManifest = false;
+      let hasAudio = false;
+      const mReq = tx.objectStore('manifest').get(tid);
+      const aReq = tx.objectStore('audio').getKey(tid);
+      mReq.onsuccess = () => { hasManifest = !!mReq.result; };
+      aReq.onsuccess = () => { hasAudio = aReq.result !== undefined; };
+      tx.oncomplete = () => resolve(hasManifest && hasAudio);
+      tx.onerror = () => resolve(false);
     });
   } catch (e) {
     return false;
@@ -150,13 +158,22 @@ export const getOfflineAudioUrl = async (trackId) => {
  * Authentic Stream Strategy: Downloads real audio stream directly from backend
  * Never substitutes dummy soundtracks or synthetic audio!
  */
-export const downloadTrackOffline = async (track, isManual = true, onProgress = null) => {
+export const downloadTrackOffline = async (track, isManual = true, onProgress = null, onError = null) => {
   const trackId = String(track?.id || track?._id || track?.trackId || track?.videoId || '');
-  if (!trackId) return false;
+  if (!trackId) {
+    if (onError) onError('Invalid track ID.');
+    return false;
+  }
 
-  if (onProgress) onProgress(0.15);
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    if (onError) onError('You are offline. Connect to the internet to download.');
+    return false;
+  }
+
+  if (onProgress) onProgress(0.05);
 
   let blob = null;
+  let lastErrorMsg = null;
 
   // 1. Use the configured API base URL with auth credentials (no hardcoded localhost/prod URLs)
   const apiBase = (api.defaults?.baseURL || '').replace(/\/+$/, '');
@@ -168,47 +185,99 @@ export const downloadTrackOffline = async (track, isManual = true, onProgress = 
       ]
     : [];
 
+  if (candidateEndpoints.length === 0) {
+    if (onError) onError('API server URL is not configured.');
+    return false;
+  }
+
   const token = (() => {
     try { return localStorage.getItem('musicfy_token'); } catch (e) { return null; }
   })();
   const fetchHeaders = token ? { Authorization: `Bearer ${token}` } : {};
 
-  if (typeof navigator !== 'undefined' && navigator.onLine) {
-    for (const url of candidateEndpoints) {
-      try {
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 90000); // 90s for full real audio download
-        const res = await fetch(url, {
-          signal: controller.signal,
-          mode: 'cors',
-          credentials: 'include',
-          headers: fetchHeaders
-        });
-        clearTimeout(timeoutId);
-        if (res.ok) {
-          const resBlob = await res.blob();
-          // Ensure blob is authentic audio and not an error response or small dummy
-          if (resBlob && resBlob.size > 50000 && !resBlob.type.includes('json') && !resBlob.type.includes('html')) {
-            blob = resBlob;
-            break;
+  for (const url of candidateEndpoints) {
+    let timeoutId = null;
+    try {
+      const controller = new AbortController();
+      timeoutId = setTimeout(() => controller.abort(), 90000); // 90s for full real audio download
+      const res = await fetch(url, {
+        signal: controller.signal,
+        mode: 'cors',
+        credentials: 'include',
+        headers: fetchHeaders
+      });
+
+      if (!res.ok) {
+        if (res.status === 401 || res.status === 403) {
+          lastErrorMsg = 'Please sign in again to download this track.';
+          break;
+        } else if (res.status === 502 || res.status === 503 || res.status === 504) {
+          lastErrorMsg = 'Audio server is temporarily unavailable for this track.';
+        } else {
+          lastErrorMsg = `Download failed (HTTP ${res.status}).`;
+        }
+        continue;
+      }
+
+      const contentType = (res.headers.get('content-type') || '').toLowerCase();
+      if (contentType.includes('application/json') || contentType.includes('text/html')) {
+        lastErrorMsg = 'Server did not return an audio file.';
+        continue;
+      }
+
+      let resBlob = null;
+      const contentLength = parseInt(res.headers.get('content-length') || '0', 10);
+
+      if (res.body && typeof res.body.getReader === 'function' && onProgress) {
+        const reader = res.body.getReader();
+        const chunks = [];
+        let received = 0;
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value) {
+            chunks.push(value);
+            received += value.byteLength;
+            if (contentLength > 0) {
+              const pct = 0.05 + Math.min(0.85, (received / contentLength) * 0.85);
+              onProgress(pct);
+            }
           }
         }
-      } catch (e) {
-        // Try next endpoint
+        resBlob = new Blob(chunks, { type: contentType.startsWith('audio/') ? contentType : 'audio/webm' });
+      } else {
+        resBlob = await res.blob();
       }
+
+      // Ensure blob is authentic audio and not an error response or small dummy
+      if (resBlob && resBlob.size >= MIN_VALID_AUDIO_BYTES && !resBlob.type.includes('json') && !resBlob.type.includes('html')) {
+        blob = resBlob;
+        break;
+      } else {
+        lastErrorMsg = 'Downloaded file was incomplete or invalid.';
+      }
+    } catch (e) {
+      if (e?.name === 'AbortError') {
+        lastErrorMsg = 'Download timed out. Try again on a faster connection.';
+      } else {
+        lastErrorMsg = 'Network error while downloading track.';
+      }
+      console.warn(`Download attempt failed for ${url}:`, e?.message || e);
+    } finally {
+      if (timeoutId) clearTimeout(timeoutId);
     }
   }
 
-  if (onProgress) onProgress(0.75);
-
   // 2. If real stream could not be fetched, fail honestly!
   // NEVER generate dummy/piano synthesized audio loops.
-  if (!blob || blob.size < 50000) {
-    console.warn(`Could not acquire authentic audio stream for track ${trackId}`);
+  if (!blob || blob.size < MIN_VALID_AUDIO_BYTES) {
+    const finalReason = lastErrorMsg || `Could not download audio for this track.`;
+    console.warn(`Could not acquire authentic audio stream for track ${trackId}: ${finalReason}`);
+    if (onError) onError(finalReason);
     return false;
   }
 
-  if (onProgress) onProgress(0.9);
+  if (onProgress) onProgress(0.92);
 
   // 3. Save real audio stream to IndexedDB
   try {
@@ -333,8 +402,8 @@ export const getOfflineStorageUsage = async () => {
   let manualBytes = 0;
   let autoCachedBytes = 0;
 
-  manualTracks.forEach((t) => { manualBytes += (t.fileSize || 3500000); });
-  autoCachedTracks.forEach((t) => { autoCachedBytes += (t.fileSize || 3500000); });
+  manualTracks.forEach((t) => { manualBytes += (Number(t.fileSize) || 0); });
+  autoCachedTracks.forEach((t) => { autoCachedBytes += (Number(t.fileSize) || 0); });
 
   const totalBytes = manualBytes + autoCachedBytes;
 
