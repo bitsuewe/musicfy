@@ -6,7 +6,7 @@ import { logger } from '../utils/logger.js';
 
 const execFileAsync = promisify(execFile);
 
-const IOS_USER_AGENT = 'com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X)';
+const IOS_USER_AGENT = 'com.google.ios.youtube/20.11.6 (iPhone10,4; U; CPU iOS 16_7_7 like Mac OS X)';
 const WEB_USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
 
 // Bounded LRU-like cache for audio stream descriptors (2 hours TTL, max 500 entries)

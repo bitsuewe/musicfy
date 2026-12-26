@@ -213,125 +213,170 @@ public class NativeAudioPlugin extends Plugin {
             InputStream in = null;
             FileOutputStream out = null;
             File tmpFile = new File(userDir, safeTrackId + ".part");
+            String lastErr = null;
 
-            try {
-                URL url = new URL(rawUrl);
-                conn = (HttpURLConnection) url.openConnection();
-                conn.setRequestMethod("GET");
-                conn.setConnectTimeout(15000);
-                conn.setReadTimeout(90000);
-                conn.setInstanceFollowRedirects(true);
-                if (token != null && !token.trim().isEmpty()) {
-                    conn.setRequestProperty("Authorization", "Bearer " + token.trim());
-                }
-                conn.connect();
-
-                int code = conn.getResponseCode();
-                if (code == 401 || code == 403) {
-                    call.reject("Please sign in again to download this track.");
-                    return;
-                }
-                if (code < 200 || code >= 300) {
-                    call.reject(code >= 500
-                            ? "Audio server is temporarily unavailable for this track."
-                            : "Download failed (HTTP " + code + ").");
-                    return;
-                }
-
-                String contentType = conn.getContentType();
-                if (contentType != null) {
-                    String ctLower = contentType.toLowerCase();
-                    if (ctLower.contains("application/json") || ctLower.contains("text/html")) {
-                        call.reject("Server did not return an audio file.");
-                        return;
-                    }
-                }
-
-                long totalLength = conn.getContentLengthLong();
-                String ext = extForContentType(contentType);
-                File destFile = new File(userDir, safeTrackId + "." + ext);
-
-                in = conn.getInputStream();
-                out = new FileOutputStream(tmpFile);
-
-                byte[] buffer = new byte[16384];
-                int read;
-                long received = 0L;
-                long lastEmit = 0L;
-
-                while ((read = in.read(buffer)) != -1) {
-                    out.write(buffer, 0, read);
-                    received += read;
-                    if (totalLength > 0) {
-                        long now = System.currentTimeMillis();
-                        if (now - lastEmit > 250L) {
-                            lastEmit = now;
-                            double pct = Math.min(0.95, (double) received / (double) totalLength);
-                            notifyDownloadProgress(trackId, pct);
-                        }
-                    }
-                }
-                out.flush();
-                out.close();
-                out = null;
-
-                if (received < MIN_VALID_AUDIO_BYTES) {
-                    tmpFile.delete();
-                    call.reject("Downloaded file was incomplete or invalid.");
-                    return;
-                }
-
-                if (destFile.exists()) {
-                    destFile.delete();
-                }
-                if (!tmpFile.renameTo(destFile)) {
-                    call.reject("Failed to save offline file to device storage.");
-                    return;
-                }
-
-                // Update user-scoped manifest.json atomically
-                synchronized (manifestLock) {
-                    JSONArray manifest = readManifest(userDir);
-                    JSONArray next = new JSONArray();
-                    for (int i = 0; i < manifest.length(); i++) {
-                        JSONObject item = manifest.optJSONObject(i);
-                        if (item != null && !safeTrackId.equals(sanitizeSegment(item.optString("id"), ""))) {
-                            next.put(item);
-                        }
-                    }
-
-                    JSONObject entry = new JSONObject();
-                    entry.put("id", trackId);
-                    entry.put("userId", userId);
-                    entry.put("title", title);
-                    entry.put("artistName", artistName);
-                    entry.put("thumbnail", thumbnail);
-                    entry.put("durationSec", durationSec);
-                    entry.put("category", category);
-                    entry.put("fileSize", received);
-                    entry.put("filePath", destFile.getAbsolutePath());
-                    entry.put("contentType", contentType != null ? contentType : "audio/" + ext);
-                    entry.put("downloadedAt", System.currentTimeMillis());
-                    entry.put("isManual", isManual);
-                    next.put(entry);
-
-                    writeManifest(userDir, next);
-                }
-
-                notifyDownloadProgress(trackId, 1.0);
-                JSObject res = new JSObject();
-                res.put("filePath", destFile.getAbsolutePath());
-                res.put("fileSize", received);
-                res.put("ext", ext);
-                call.resolve(res);
-            } catch (Exception e) {
-                tmpFile.delete();
-                call.reject("Download error: " + (e.getMessage() != null ? e.getMessage() : "network failure"));
-            } finally {
-                try { if (out != null) out.close(); } catch (Exception ignored) {}
-                try { if (in != null) in.close(); } catch (Exception ignored) {}
-                if (conn != null) conn.disconnect();
+            // Build candidate attempts: 1) On-device Innertube IOS direct audio/mp4, 2) Server fallback URL
+            java.util.List<String[]> attempts = new java.util.ArrayList<>();
+            YouTubeAudioResolver.ResolvedAudio resolved = YouTubeAudioResolver.resolve(trackId, false);
+            if (resolved != null && resolved.url != null) {
+                attempts.add(new String[]{"direct", resolved.url, resolved.userAgent, resolved.ext});
             }
+            if (rawUrl != null && (rawUrl.startsWith("https://") || rawUrl.startsWith("http://"))) {
+                attempts.add(new String[]{"server", rawUrl, "Mozilla/5.0 (Linux; Android 14) Musicfy/1.0", ""});
+            }
+
+            if (attempts.isEmpty()) {
+                call.reject("Could not locate audio stream for this track.");
+                return;
+            }
+
+            for (int attemptIdx = 0; attemptIdx < attempts.size(); attemptIdx++) {
+                String[] attempt = attempts.get(attemptIdx);
+                String mode = attempt[0];
+                String targetUrl = attempt[1];
+                String ua = attempt[2];
+                String hintExt = attempt[3];
+
+                try {
+                    URL url = new URL(targetUrl);
+                    conn = (HttpURLConnection) url.openConnection();
+                    conn.setRequestMethod("GET");
+                    conn.setConnectTimeout(12000);
+                    conn.setReadTimeout(30000);
+                    conn.setInstanceFollowRedirects(true);
+                    if (ua != null && !ua.isEmpty()) {
+                        conn.setRequestProperty("User-Agent", ua);
+                    }
+                    if ("server".equals(mode) && token != null && !token.trim().isEmpty()) {
+                        conn.setRequestProperty("Authorization", "Bearer " + token.trim());
+                    }
+                    conn.connect();
+
+                    int code = conn.getResponseCode();
+                    if ("direct".equals(mode) && (code == 403 || code == 410)) {
+                        YouTubeAudioResolver.invalidate(trackId);
+                        YouTubeAudioResolver.ResolvedAudio fresh = YouTubeAudioResolver.resolve(trackId, true);
+                        if (fresh != null && fresh.url != null) {
+                            conn.disconnect();
+                            conn = null;
+                            attempts.add(attemptIdx + 1, new String[]{"direct-retry", fresh.url, fresh.userAgent, fresh.ext});
+                            continue;
+                        }
+                    }
+                    if ("server".equals(mode) && (code == 401 || code == 403)) {
+                        lastErr = "Please sign in again to download this track.";
+                        continue;
+                    }
+                    if (code < 200 || code >= 300) {
+                        lastErr = code >= 500
+                                ? "Audio server is temporarily unavailable (HTTP " + code + ")."
+                                : "Download failed (HTTP " + code + ").";
+                        continue;
+                    }
+
+                    String contentType = conn.getContentType();
+                    if (contentType != null) {
+                        String ctLower = contentType.toLowerCase();
+                        if (ctLower.contains("application/json") || ctLower.contains("text/html")) {
+                            lastErr = "Server did not return an audio file.";
+                            continue;
+                        }
+                    }
+
+                    long totalLength = conn.getContentLengthLong();
+                    String ext = (hintExt != null && !hintExt.isEmpty()) ? hintExt : extForContentType(contentType);
+                    File destFile = new File(userDir, safeTrackId + "." + ext);
+
+                    in = conn.getInputStream();
+                    out = new FileOutputStream(tmpFile);
+
+                    byte[] buffer = new byte[16384];
+                    int read;
+                    long received = 0L;
+                    long lastEmit = 0L;
+
+                    while ((read = in.read(buffer)) != -1) {
+                        out.write(buffer, 0, read);
+                        received += read;
+                        if (totalLength > 0) {
+                            long now = System.currentTimeMillis();
+                            if (now - lastEmit > 250L) {
+                                lastEmit = now;
+                                double pct = Math.min(0.95, (double) received / (double) totalLength);
+                                notifyDownloadProgress(trackId, pct);
+                            }
+                        }
+                    }
+                    out.flush();
+                    out.close();
+                    out = null;
+                    in.close();
+                    in = null;
+                    conn.disconnect();
+                    conn = null;
+
+                    if (received < MIN_VALID_AUDIO_BYTES) {
+                        tmpFile.delete();
+                        lastErr = "Downloaded file was incomplete or invalid.";
+                        continue;
+                    }
+
+                    if (destFile.exists()) {
+                        destFile.delete();
+                    }
+                    if (!tmpFile.renameTo(destFile)) {
+                        lastErr = "Failed to save offline file to device storage.";
+                        continue;
+                    }
+
+                    // Update user-scoped manifest.json atomically
+                    synchronized (manifestLock) {
+                        JSONArray manifest = readManifest(userDir);
+                        JSONArray next = new JSONArray();
+                        for (int i = 0; i < manifest.length(); i++) {
+                            JSONObject item = manifest.optJSONObject(i);
+                            if (item != null && !safeTrackId.equals(sanitizeSegment(item.optString("id"), ""))) {
+                                next.put(item);
+                            }
+                        }
+
+                        JSONObject entry = new JSONObject();
+                        entry.put("id", trackId);
+                        entry.put("userId", userId);
+                        entry.put("title", title);
+                        entry.put("artistName", artistName);
+                        entry.put("thumbnail", thumbnail);
+                        entry.put("durationSec", durationSec);
+                        entry.put("category", category);
+                        entry.put("fileSize", received);
+                        entry.put("filePath", destFile.getAbsolutePath());
+                        entry.put("contentType", contentType != null ? contentType : "audio/" + ext);
+                        entry.put("downloadedAt", System.currentTimeMillis());
+                        entry.put("isManual", isManual);
+                        next.put(entry);
+
+                        writeManifest(userDir, next);
+                    }
+
+                    notifyDownloadProgress(trackId, 1.0);
+                    JSObject res = new JSObject();
+                    res.put("filePath", destFile.getAbsolutePath());
+                    res.put("fileSize", received);
+                    res.put("ext", ext);
+                    res.put("source", mode);
+                    call.resolve(res);
+                    return;
+                } catch (Exception e) {
+                    tmpFile.delete();
+                    lastErr = "Download error: " + (e.getMessage() != null ? e.getMessage() : "network failure");
+                } finally {
+                    try { if (out != null) { out.close(); out = null; } } catch (Exception ignored) {}
+                    try { if (in != null) { in.close(); in = null; } } catch (Exception ignored) {}
+                    if (conn != null) { conn.disconnect(); conn = null; }
+                }
+            }
+
+            call.reject(lastErr != null ? lastErr : "Could not download audio for this track.");
         });
     }
 
@@ -474,6 +519,46 @@ public class NativeAudioPlugin extends Plugin {
             try { writeManifest(userDir, next); } catch (Exception ignored) {}
         }
         call.resolve();
+    }
+
+    @PluginMethod
+    public void playTrackNative(PluginCall call) {
+        String trackId = call.getString("trackId", "");
+        if (trackId == null || trackId.trim().isEmpty()) {
+            call.reject("trackId is required");
+            return;
+        }
+        String fallbackUrl = call.getString("fallbackUrl", "");
+        String title = call.getString("title", "Musicfy");
+        String artist = call.getString("artist", "Playing Music");
+        String artwork = call.getString("artwork", "");
+        Integer positionSec = call.getInt("position", 0);
+        Integer durationSec = call.getInt("duration", 0);
+        Double volume = call.getDouble("volume", 0.8);
+
+        Context context = getContext();
+        if (context == null) {
+            call.reject("Context is null");
+            return;
+        }
+
+        Intent intent = new Intent(context, MusicPlaybackService.class);
+        intent.setAction(MusicPlaybackService.ACTION_PLAY_TRACK);
+        intent.putExtra(MusicPlaybackService.EXTRA_TRACK_ID, trackId.trim());
+        intent.putExtra(MusicPlaybackService.EXTRA_URL, fallbackUrl != null ? fallbackUrl.trim() : "");
+        intent.putExtra(MusicPlaybackService.EXTRA_TITLE, title);
+        intent.putExtra(MusicPlaybackService.EXTRA_ARTIST, artist);
+        intent.putExtra(MusicPlaybackService.EXTRA_ARTWORK, artwork);
+        intent.putExtra(MusicPlaybackService.EXTRA_POSITION_SEC, positionSec != null ? Math.max(0, positionSec) : 0);
+        intent.putExtra(MusicPlaybackService.EXTRA_DURATION_SEC, durationSec != null ? Math.max(0, durationSec) : 0);
+        intent.putExtra(MusicPlaybackService.EXTRA_VOLUME, volume != null ? Math.max(0.0f, Math.min(1.0f, volume.floatValue())) : 0.8f);
+
+        try {
+            ContextCompat.startForegroundService(context, intent);
+            call.resolve();
+        } catch (Exception e) {
+            call.reject("Failed to start native track playback: " + e.getMessage());
+        }
     }
 
     @PluginMethod

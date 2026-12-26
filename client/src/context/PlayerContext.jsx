@@ -1067,10 +1067,48 @@ export const PlayerProvider = ({ children }) => {
         }
       }
 
-      // 2. Signed-in online track via short-lived HMAC-signed stream
-      //    On native Android APK, play via native MediaPlayer inside MusicPlaybackService
-      //    so audio keeps playing with the screen off & across other apps!
+      // 2. Signed-in online track:
+      //    - On native Android APK: resolve direct audio/mp4 (AAC itag 140) on the phone's own IP inside
+      //      MusicPlaybackService's foreground MediaPlayer (zero datacenter bot-blocks, zero cold-start delay,
+      //      guaranteed audio with screen off & across other apps!).
+      //    - On web browsers: use short-lived HMAC-signed <audio> stream from backend.
       if (userRef.current && (typeof navigator === 'undefined' || navigator.onLine)) {
+        if (Capacitor.isNativePlatform()) {
+          activeEngineRef.current = 'native';
+          activeAudioIsRemoteRef.current = false;
+          streamExpiresAtRef.current = 0;
+          isChangingTrackRef.current = false;
+
+          if (audioEl) {
+            try {
+              audioEl.onerror = null;
+              audioEl.pause();
+              audioEl.removeAttribute('src');
+              audioEl.load();
+            } catch (e) {}
+          }
+          if (playerRef.current && playerRef.current.pauseVideo) {
+            try { playerRef.current.pauseVideo(); } catch (e) {}
+          }
+
+          try {
+            await NativeAudio.playTrackNative({
+              trackId: track.id,
+              fallbackUrl: '',
+              title: track.title || 'Musicfy',
+              artist: track.artistName || 'Playing Music',
+              artwork: track.thumbnail || 'https://i.ytimg.com/vi/fHI8X4OXluQ/hqdefault.jpg',
+              position: Math.max(0, Math.round(startTime || 0)),
+              duration: Math.max(0, Math.round(track.durationSec || 200)),
+              volume: Math.max(0, Math.min(1, (isMuted ? 0 : volume) / 100))
+            });
+            return;
+          } catch (nativeErr) {
+            console.warn('Native playTrackNative failed, falling back:', nativeErr);
+            if (requestId !== playRequestIdRef.current) return;
+          }
+        }
+
         try {
           const res = await api.post(`/music/stream-url/${encodeURIComponent(track.id)}`);
           if (requestId !== playRequestIdRef.current) return;
@@ -1082,34 +1120,16 @@ export const PlayerProvider = ({ children }) => {
               activeAudioIsRemoteRef.current = true;
               streamExpiresAtRef.current = expiresAtMs;
               isChangingTrackRef.current = false;
-
-              if (audioEl) {
-                try {
-                  audioEl.onerror = null;
-                  audioEl.pause();
-                  audioEl.removeAttribute('src');
-                  audioEl.load();
-                } catch (e) {}
-              }
-              if (playerRef.current && playerRef.current.pauseVideo) {
-                try { playerRef.current.pauseVideo(); } catch (e) {}
-              }
-
-              try {
-                await NativeAudio.playUrl({
-                  url: signedUrl,
-                  title: track.title || 'Musicfy',
-                  artist: track.artistName || 'Playing Music',
-                  artwork: track.thumbnail || 'https://i.ytimg.com/vi/fHI8X4OXluQ/hqdefault.jpg',
-                  position: Math.max(0, Math.round(startTime || 0)),
-                  duration: Math.max(0, Math.round(track.durationSec || 200)),
-                  volume: Math.max(0, Math.min(1, (isMuted ? 0 : volume) / 100))
-                });
-                return;
-              } catch (nativeErr) {
-                console.warn('Native MediaPlayer playUrl failed, falling back:', nativeErr);
-                if (requestId !== playRequestIdRef.current) return;
-              }
+              await NativeAudio.playUrl({
+                url: signedUrl,
+                title: track.title || 'Musicfy',
+                artist: track.artistName || 'Playing Music',
+                artwork: track.thumbnail || 'https://i.ytimg.com/vi/fHI8X4OXluQ/hqdefault.jpg',
+                position: Math.max(0, Math.round(startTime || 0)),
+                duration: Math.max(0, Math.round(track.durationSec || 200)),
+                volume: Math.max(0, Math.min(1, (isMuted ? 0 : volume) / 100))
+              });
+              return;
             } else if (audioEl) {
               startDirectAudio(audioEl, signedUrl, startTime, true, expiresAtMs);
               return;

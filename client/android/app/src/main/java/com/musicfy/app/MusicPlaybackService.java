@@ -26,6 +26,7 @@ import android.os.PowerManager;
 import android.support.v4.media.MediaMetadataCompat;
 import android.support.v4.media.session.MediaSessionCompat;
 import android.support.v4.media.session.PlaybackStateCompat;
+import android.util.Log;
 
 import androidx.core.app.NotificationCompat;
 import androidx.media.app.NotificationCompat.MediaStyle;
@@ -53,6 +54,7 @@ public class MusicPlaybackService extends Service {
     public static final String ACTION_UPDATE = "com.musicfy.app.UPDATE";
 
     // Native MediaPlayer engine actions (run completely independent of WebView lifecycle)
+    public static final String ACTION_PLAY_TRACK = "com.musicfy.app.PLAY_TRACK";
     public static final String ACTION_PLAY_URL = "com.musicfy.app.PLAY_URL";
     public static final String ACTION_PAUSE_NATIVE = "com.musicfy.app.PAUSE_NATIVE";
     public static final String ACTION_RESUME_NATIVE = "com.musicfy.app.RESUME_NATIVE";
@@ -60,6 +62,7 @@ public class MusicPlaybackService extends Service {
     public static final String ACTION_SET_VOLUME = "com.musicfy.app.SET_VOLUME";
     public static final String ACTION_STOP_NATIVE = "com.musicfy.app.STOP_NATIVE";
 
+    public static final String EXTRA_TRACK_ID = "extra_track_id";
     public static final String EXTRA_URL = "extra_url";
     public static final String EXTRA_TITLE = "extra_title";
     public static final String EXTRA_ARTIST = "extra_artist";
@@ -94,8 +97,12 @@ public class MusicPlaybackService extends Service {
     private long currentDurationMs = 0L;
     private volatile Bitmap currentArtBitmap = null;
     private final ExecutorService artworkExecutor = Executors.newSingleThreadExecutor();
+    private final ExecutorService resolveExecutor = Executors.newSingleThreadExecutor();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private long lastNotificationProgressUpdateMs = 0L;
+    private String activeTrackIdForRetry = null;
+    private String activeFallbackUrlForRetry = null;
+    private boolean retriedFreshUrl = false;
 
     private final Runnable progressRunnable = new Runnable() {
         @Override
@@ -341,12 +348,66 @@ public class MusicPlaybackService extends Service {
         abandonAudioFocus();
     }
 
+    private void startNativeTrack(String trackId, String fallbackUrl, String title, String artist, String artworkUrl, int positionSec, int durationSec, float volume, boolean forceRefresh) {
+        releaseNativePlayer();
+
+        final int gen = ++playbackGeneration;
+        usingNativePlayer = true;
+        mediaPlayerPrepared = false;
+        activeTrackIdForRetry = trackId;
+        activeFallbackUrlForRetry = (fallbackUrl != null && !fallbackUrl.isEmpty()) ? fallbackUrl : null;
+        retriedFreshUrl = forceRefresh;
+        userVolume = Math.max(0.0f, Math.min(1.0f, volume));
+        currentTitle = (title != null && !title.isEmpty()) ? title : "Musicfy";
+        currentArtist = (artist != null && !artist.isEmpty()) ? artist : "Playing Music";
+        pendingSeekMs = Math.max(0L, positionSec) * 1000L;
+        currentPositionMs = pendingSeekMs;
+        currentDurationMs = Math.max(0L, durationSec) * 1000L;
+        isPlaying = true;
+
+        acquireWakeLock();
+        if (artworkUrl != null && !artworkUrl.equals(currentArtworkUrl)) {
+            currentArtworkUrl = artworkUrl;
+            updateNotificationAndSession();
+            loadArtworkAsync(artworkUrl);
+        } else {
+            updateNotificationAndSession();
+        }
+
+        requestAudioFocus();
+        NativeAudioPlugin.notifyNativeState("buffering", positionSec, durationSec, null);
+
+        resolveExecutor.execute(() -> {
+            YouTubeAudioResolver.ResolvedAudio resolved = YouTubeAudioResolver.resolve(trackId, forceRefresh);
+            final String targetUrl;
+            final String targetUa;
+            if (resolved != null && resolved.url != null) {
+                targetUrl = resolved.url;
+                targetUa = resolved.userAgent;
+            } else if (fallbackUrl != null && !fallbackUrl.isEmpty()) {
+                targetUrl = fallbackUrl;
+                targetUa = "Mozilla/5.0 (Linux; Android 14) Musicfy/1.0";
+            } else {
+                mainHandler.post(() -> handleNativeError(gen, "resolve_failed"));
+                return;
+            }
+
+            mainHandler.post(() -> {
+                if (gen != playbackGeneration || !usingNativePlayer) return;
+                attachMediaPlayer(gen, targetUrl, targetUa);
+            });
+        });
+    }
+
     private void startNativeUrl(String url, String title, String artist, String artworkUrl, int positionSec, int durationSec, float volume) {
         releaseNativePlayer();
 
         final int gen = ++playbackGeneration;
         usingNativePlayer = true;
         mediaPlayerPrepared = false;
+        activeTrackIdForRetry = null;
+        activeFallbackUrlForRetry = null;
+        retriedFreshUrl = true;
         userVolume = Math.max(0.0f, Math.min(1.0f, volume));
         currentTitle = (title != null && !title.isEmpty()) ? title : "Musicfy";
         currentArtist = (artist != null && !artist.isEmpty()) ? artist : "Playing Music";
@@ -368,6 +429,10 @@ public class MusicPlaybackService extends Service {
         requestAudioFocus();
         NativeAudioPlugin.notifyNativeState("buffering", positionSec, durationSec, null);
 
+        attachMediaPlayer(gen, url, "Mozilla/5.0 (Linux; Android 14) Musicfy/1.0");
+    }
+
+    private void attachMediaPlayer(final int gen, final String url, final String userAgent) {
         try {
             final MediaPlayer mp = new MediaPlayer();
             mediaPlayer = mp;
@@ -382,7 +447,9 @@ public class MusicPlaybackService extends Service {
 
             if (url.startsWith("https://") || url.startsWith("http://")) {
                 Map<String, String> headers = new HashMap<>();
-                headers.put("User-Agent", "Mozilla/5.0 (Linux; Android 14) Musicfy/1.0");
+                headers.put("User-Agent", (userAgent != null && !userAgent.isEmpty())
+                        ? userAgent
+                        : YouTubeAudioResolver.IOS_USER_AGENT);
                 mp.setDataSource(getApplicationContext(), Uri.parse(url), headers);
             } else {
                 String localPath = url.startsWith("file://") ? Uri.parse(url).getPath() : url;
@@ -413,6 +480,7 @@ public class MusicPlaybackService extends Service {
                         player.start();
                         acquireWakeLock();
                         startProgressUpdates();
+                        Log.i("MusicfyAudio", "Native MediaPlayer started (" + currentDurationMs + "ms)");
                         NativeAudioPlugin.notifyNativeState(
                                 "playing",
                                 (int) (Math.max(0, player.getCurrentPosition()) / 1000),
@@ -449,12 +517,32 @@ public class MusicPlaybackService extends Service {
 
             mp.setOnErrorListener((player, what, extra) -> {
                 if (gen != playbackGeneration) return true;
+                Log.e("MusicfyAudio", "MediaPlayer error what=" + what + " extra=" + extra);
+                // If cached googlevideo URL failed once, invalidate cache & retry fresh once
+                if (activeTrackIdForRetry != null && !retriedFreshUrl) {
+                    String retryId = activeTrackIdForRetry;
+                    String retryFallback = activeFallbackUrlForRetry;
+                    YouTubeAudioResolver.invalidate(retryId);
+                    startNativeTrack(
+                            retryId,
+                            retryFallback,
+                            currentTitle,
+                            currentArtist,
+                            currentArtworkUrl,
+                            (int) (currentPositionMs / 1000L),
+                            (int) (currentDurationMs / 1000L),
+                            userVolume,
+                            true
+                    );
+                    return true;
+                }
                 handleNativeError(gen, "media_error_" + what + "_" + extra);
                 return true;
             });
 
             mp.prepareAsync();
         } catch (Exception e) {
+            Log.e("MusicfyAudio", "DataSource failed: " + e.getMessage());
             handleNativeError(gen, "datasource_failed: " + e.getMessage());
         }
     }
@@ -542,7 +630,22 @@ public class MusicPlaybackService extends Service {
         if (intent != null && intent.getAction() != null) {
             String action = intent.getAction();
 
-            if (ACTION_PLAY_URL.equals(action)) {
+            if (ACTION_PLAY_TRACK.equals(action)) {
+                String trackId = intent.getStringExtra(EXTRA_TRACK_ID);
+                if (trackId != null && !trackId.isEmpty()) {
+                    startNativeTrack(
+                            trackId,
+                            intent.getStringExtra(EXTRA_URL),
+                            intent.getStringExtra(EXTRA_TITLE),
+                            intent.getStringExtra(EXTRA_ARTIST),
+                            intent.getStringExtra(EXTRA_ARTWORK),
+                            intent.getIntExtra(EXTRA_POSITION_SEC, 0),
+                            intent.getIntExtra(EXTRA_DURATION_SEC, 0),
+                            intent.getFloatExtra(EXTRA_VOLUME, 0.8f),
+                            false
+                    );
+                }
+            } else if (ACTION_PLAY_URL.equals(action)) {
                 String url = intent.getStringExtra(EXTRA_URL);
                 if (url != null && !url.isEmpty()) {
                     startNativeUrl(
@@ -790,6 +893,7 @@ public class MusicPlaybackService extends Service {
         releaseNativePlayer();
         releaseWakeLock();
         artworkExecutor.shutdownNow();
+        resolveExecutor.shutdownNow();
         if (mediaSession != null) {
             mediaSession.setActive(false);
             mediaSession.release();
