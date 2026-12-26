@@ -105,8 +105,8 @@ export const streamTrack = async (req, res) => {
     if (!id || !id.trim()) {
       return res.status(400).json({ error: 'Track ID is required' });
     }
-    // Prefer Range-capable direct proxy so mobile <audio> seeking works (especially iOS Safari)
-    await pipeAudioStream(id.trim(), res, false, 'track.webm', req.headers.range || null, true);
+    // Prefer Range-capable direct proxy so mobile <audio> / Android MediaPlayer seeking works smoothly
+    await pipeAudioStream(id.trim(), res, false, id.trim(), req.headers.range || null);
   } catch (err) {
     logger.error('Stream track error:', err);
     if (!res.headersSent) {

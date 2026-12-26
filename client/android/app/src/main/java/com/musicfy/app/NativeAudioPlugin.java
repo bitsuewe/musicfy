@@ -4,21 +4,46 @@ import android.content.Context;
 import android.content.Intent;
 import androidx.core.content.ContextCompat;
 
+import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
 
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
 @CapacitorPlugin(name = "NativeAudioPlugin")
 public class NativeAudioPlugin extends Plugin {
 
+    private static final long MIN_VALID_AUDIO_BYTES = 50000L;
     private static NativeAudioPlugin instance;
+    private final ExecutorService downloadExecutor = Executors.newFixedThreadPool(2);
+    private final Object manifestLock = new Object();
 
     @Override
     public void load() {
         super.load();
         instance = this;
+    }
+
+    @Override
+    protected void handleOnDestroy() {
+        downloadExecutor.shutdownNow();
+        super.handleOnDestroy();
     }
 
     public static void notifyAction(String action) {
@@ -58,6 +83,397 @@ public class NativeAudioPlugin extends Plugin {
             ret.put("duration", Math.max(0, durationSec));
             instance.notifyListeners("nativeProgress", ret);
         }
+    }
+
+    private static void notifyDownloadProgress(String trackId, double progress) {
+        if (instance != null) {
+            JSObject ret = new JSObject();
+            ret.put("trackId", trackId);
+            ret.put("progress", progress);
+            instance.notifyListeners("offlineDownloadProgress", ret);
+        }
+    }
+
+    private String sanitizeSegment(String raw, String fallback) {
+        if (raw == null) return fallback;
+        String clean = raw.trim().replaceAll("[^a-zA-Z0-9_-]", "");
+        if (clean.isEmpty()) return fallback;
+        return clean.length() > 64 ? clean.substring(0, 64) : clean;
+    }
+
+    private File getUserOfflineDir(Context context, String userId) {
+        String safeUser = sanitizeSegment(userId, "");
+        if (safeUser.isEmpty()) return null;
+        File dir = new File(new File(context.getFilesDir(), "offline"), safeUser);
+        if (!dir.exists()) {
+            dir.mkdirs();
+        }
+        return dir;
+    }
+
+    private File getManifestFile(File userDir) {
+        return new File(userDir, "manifest.json");
+    }
+
+    private JSONArray readManifest(File userDir) {
+        File manifestFile = getManifestFile(userDir);
+        if (!manifestFile.exists()) return new JSONArray();
+        try (FileInputStream fis = new FileInputStream(manifestFile);
+             BufferedReader reader = new BufferedReader(new InputStreamReader(fis, StandardCharsets.UTF_8))) {
+            StringBuilder sb = new StringBuilder();
+            String line;
+            while ((line = reader.readLine()) != null) {
+                sb.append(line);
+            }
+            return new JSONArray(sb.toString());
+        } catch (Exception e) {
+            return new JSONArray();
+        }
+    }
+
+    private void writeManifest(File userDir, JSONArray arr) throws Exception {
+        File manifestFile = getManifestFile(userDir);
+        File tmpFile = new File(userDir, "manifest.json.tmp");
+        try (FileOutputStream fos = new FileOutputStream(tmpFile)) {
+            fos.write(arr.toString().getBytes(StandardCharsets.UTF_8));
+            fos.flush();
+        }
+        if (!tmpFile.renameTo(manifestFile)) {
+            try (FileOutputStream fos = new FileOutputStream(manifestFile)) {
+                fos.write(arr.toString().getBytes(StandardCharsets.UTF_8));
+                fos.flush();
+            }
+            tmpFile.delete();
+        }
+    }
+
+    private String extForContentType(String contentType) {
+        if (contentType == null) return "m4a";
+        String ct = contentType.toLowerCase();
+        if (ct.contains("mp4") || ct.contains("m4a") || ct.contains("aac")) return "m4a";
+        if (ct.contains("mpeg") || ct.contains("mp3")) return "mp3";
+        if (ct.contains("ogg")) return "ogg";
+        if (ct.contains("webm")) return "webm";
+        return "m4a";
+    }
+
+    private File findAudioFileForTrack(File userDir, JSONArray manifest, String safeTrackId) {
+        for (int i = 0; i < manifest.length(); i++) {
+            JSONObject item = manifest.optJSONObject(i);
+            if (item != null && safeTrackId.equals(sanitizeSegment(item.optString("id"), ""))) {
+                String storedPath = item.optString("filePath", "");
+                if (!storedPath.isEmpty()) {
+                    File f = new File(storedPath);
+                    if (f.exists() && f.length() >= MIN_VALID_AUDIO_BYTES) {
+                        return f;
+                    }
+                }
+            }
+        }
+        for (String ext : new String[]{"m4a", "webm", "mp3", "ogg"}) {
+            File candidate = new File(userDir, safeTrackId + "." + ext);
+            if (candidate.exists() && candidate.length() >= MIN_VALID_AUDIO_BYTES) {
+                return candidate;
+            }
+        }
+        return null;
+    }
+
+    @PluginMethod
+    public void downloadOfflineFile(PluginCall call) {
+        final String userId = call.getString("userId", "");
+        final String trackId = call.getString("trackId", "");
+        final String rawUrl = call.getString("url", "");
+        final String token = call.getString("token", "");
+        final String title = call.getString("title", "Track");
+        final String artistName = call.getString("artistName", "Artist");
+        final String thumbnail = call.getString("thumbnail", "");
+        final int durationSec = call.getInt("durationSec", 200);
+        final String category = call.getString("category", "Music");
+        final boolean isManual = Boolean.TRUE.equals(call.getBoolean("isManual", true));
+
+        final Context context = getContext();
+        if (context == null) {
+            call.reject("Context is null");
+            return;
+        }
+        final File userDir = getUserOfflineDir(context, userId);
+        final String safeTrackId = sanitizeSegment(trackId, "");
+        if (userDir == null || safeTrackId.isEmpty()) {
+            call.reject("Sign in required for offline downloads.");
+            return;
+        }
+        if (rawUrl == null || (!rawUrl.startsWith("https://") && !rawUrl.startsWith("http://"))) {
+            call.reject("Invalid download URL.");
+            return;
+        }
+
+        downloadExecutor.execute(() -> {
+            HttpURLConnection conn = null;
+            InputStream in = null;
+            FileOutputStream out = null;
+            File tmpFile = new File(userDir, safeTrackId + ".part");
+
+            try {
+                URL url = new URL(rawUrl);
+                conn = (HttpURLConnection) url.openConnection();
+                conn.setRequestMethod("GET");
+                conn.setConnectTimeout(15000);
+                conn.setReadTimeout(90000);
+                conn.setInstanceFollowRedirects(true);
+                if (token != null && !token.trim().isEmpty()) {
+                    conn.setRequestProperty("Authorization", "Bearer " + token.trim());
+                }
+                conn.connect();
+
+                int code = conn.getResponseCode();
+                if (code == 401 || code == 403) {
+                    call.reject("Please sign in again to download this track.");
+                    return;
+                }
+                if (code < 200 || code >= 300) {
+                    call.reject(code >= 500
+                            ? "Audio server is temporarily unavailable for this track."
+                            : "Download failed (HTTP " + code + ").");
+                    return;
+                }
+
+                String contentType = conn.getContentType();
+                if (contentType != null) {
+                    String ctLower = contentType.toLowerCase();
+                    if (ctLower.contains("application/json") || ctLower.contains("text/html")) {
+                        call.reject("Server did not return an audio file.");
+                        return;
+                    }
+                }
+
+                long totalLength = conn.getContentLengthLong();
+                String ext = extForContentType(contentType);
+                File destFile = new File(userDir, safeTrackId + "." + ext);
+
+                in = conn.getInputStream();
+                out = new FileOutputStream(tmpFile);
+
+                byte[] buffer = new byte[16384];
+                int read;
+                long received = 0L;
+                long lastEmit = 0L;
+
+                while ((read = in.read(buffer)) != -1) {
+                    out.write(buffer, 0, read);
+                    received += read;
+                    if (totalLength > 0) {
+                        long now = System.currentTimeMillis();
+                        if (now - lastEmit > 250L) {
+                            lastEmit = now;
+                            double pct = Math.min(0.95, (double) received / (double) totalLength);
+                            notifyDownloadProgress(trackId, pct);
+                        }
+                    }
+                }
+                out.flush();
+                out.close();
+                out = null;
+
+                if (received < MIN_VALID_AUDIO_BYTES) {
+                    tmpFile.delete();
+                    call.reject("Downloaded file was incomplete or invalid.");
+                    return;
+                }
+
+                if (destFile.exists()) {
+                    destFile.delete();
+                }
+                if (!tmpFile.renameTo(destFile)) {
+                    call.reject("Failed to save offline file to device storage.");
+                    return;
+                }
+
+                // Update user-scoped manifest.json atomically
+                synchronized (manifestLock) {
+                    JSONArray manifest = readManifest(userDir);
+                    JSONArray next = new JSONArray();
+                    for (int i = 0; i < manifest.length(); i++) {
+                        JSONObject item = manifest.optJSONObject(i);
+                        if (item != null && !safeTrackId.equals(sanitizeSegment(item.optString("id"), ""))) {
+                            next.put(item);
+                        }
+                    }
+
+                    JSONObject entry = new JSONObject();
+                    entry.put("id", trackId);
+                    entry.put("userId", userId);
+                    entry.put("title", title);
+                    entry.put("artistName", artistName);
+                    entry.put("thumbnail", thumbnail);
+                    entry.put("durationSec", durationSec);
+                    entry.put("category", category);
+                    entry.put("fileSize", received);
+                    entry.put("filePath", destFile.getAbsolutePath());
+                    entry.put("contentType", contentType != null ? contentType : "audio/" + ext);
+                    entry.put("downloadedAt", System.currentTimeMillis());
+                    entry.put("isManual", isManual);
+                    next.put(entry);
+
+                    writeManifest(userDir, next);
+                }
+
+                notifyDownloadProgress(trackId, 1.0);
+                JSObject res = new JSObject();
+                res.put("filePath", destFile.getAbsolutePath());
+                res.put("fileSize", received);
+                res.put("ext", ext);
+                call.resolve(res);
+            } catch (Exception e) {
+                tmpFile.delete();
+                call.reject("Download error: " + (e.getMessage() != null ? e.getMessage() : "network failure"));
+            } finally {
+                try { if (out != null) out.close(); } catch (Exception ignored) {}
+                try { if (in != null) in.close(); } catch (Exception ignored) {}
+                if (conn != null) conn.disconnect();
+            }
+        });
+    }
+
+    @PluginMethod
+    public void getOfflineFilePath(PluginCall call) {
+        String userId = call.getString("userId", "");
+        String trackId = call.getString("trackId", "");
+        Context context = getContext();
+        if (context == null) {
+            call.resolve(new JSObject().put("filePath", JSONObject.NULL));
+            return;
+        }
+        File userDir = getUserOfflineDir(context, userId);
+        String safeTrackId = sanitizeSegment(trackId, "");
+        if (userDir == null || safeTrackId.isEmpty()) {
+            call.resolve(new JSObject().put("filePath", JSONObject.NULL));
+            return;
+        }
+        synchronized (manifestLock) {
+            JSONArray manifest = readManifest(userDir);
+            File f = findAudioFileForTrack(userDir, manifest, safeTrackId);
+            JSObject ret = new JSObject();
+            ret.put("filePath", f != null ? f.getAbsolutePath() : JSONObject.NULL);
+            ret.put("exists", f != null);
+            call.resolve(ret);
+        }
+    }
+
+    @PluginMethod
+    public void listOfflineFiles(PluginCall call) {
+        String userId = call.getString("userId", "");
+        Context context = getContext();
+        JSArray outList = new JSArray();
+        if (context == null) {
+            call.resolve(new JSObject().put("tracks", outList));
+            return;
+        }
+        File userDir = getUserOfflineDir(context, userId);
+        if (userDir == null) {
+            call.resolve(new JSObject().put("tracks", outList));
+            return;
+        }
+        synchronized (manifestLock) {
+            JSONArray manifest = readManifest(userDir);
+            JSONArray cleaned = new JSONArray();
+            boolean dirty = false;
+
+            for (int i = 0; i < manifest.length(); i++) {
+                JSONObject item = manifest.optJSONObject(i);
+                if (item == null) continue;
+                String safeTrackId = sanitizeSegment(item.optString("id"), "");
+                File f = findAudioFileForTrack(userDir, manifest, safeTrackId);
+                if (f != null) {
+                    try {
+                        item.put("filePath", f.getAbsolutePath());
+                        item.put("fileSize", f.length());
+                    } catch (Exception ignored) {}
+                    cleaned.put(item);
+                    outList.put(item);
+                } else {
+                    dirty = true;
+                }
+            }
+            if (dirty) {
+                try { writeManifest(userDir, cleaned); } catch (Exception ignored) {}
+            }
+        }
+        JSObject ret = new JSObject();
+        ret.put("tracks", outList);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void deleteOfflineFile(PluginCall call) {
+        String userId = call.getString("userId", "");
+        String trackId = call.getString("trackId", "");
+        Context context = getContext();
+        if (context == null) {
+            call.resolve();
+            return;
+        }
+        File userDir = getUserOfflineDir(context, userId);
+        String safeTrackId = sanitizeSegment(trackId, "");
+        if (userDir == null || safeTrackId.isEmpty()) {
+            call.resolve();
+            return;
+        }
+        synchronized (manifestLock) {
+            JSONArray manifest = readManifest(userDir);
+            JSONArray next = new JSONArray();
+            for (int i = 0; i < manifest.length(); i++) {
+                JSONObject item = manifest.optJSONObject(i);
+                if (item == null) continue;
+                if (safeTrackId.equals(sanitizeSegment(item.optString("id"), ""))) {
+                    String fp = item.optString("filePath", "");
+                    if (!fp.isEmpty()) {
+                        new File(fp).delete();
+                    }
+                } else {
+                    next.put(item);
+                }
+            }
+            for (String ext : new String[]{"m4a", "webm", "mp3", "ogg", "part"}) {
+                File f = new File(userDir, safeTrackId + "." + ext);
+                if (f.exists()) f.delete();
+            }
+            try { writeManifest(userDir, next); } catch (Exception ignored) {}
+        }
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void clearAutoCachedOfflineFiles(PluginCall call) {
+        String userId = call.getString("userId", "");
+        Context context = getContext();
+        if (context == null) {
+            call.resolve();
+            return;
+        }
+        File userDir = getUserOfflineDir(context, userId);
+        if (userDir == null) {
+            call.resolve();
+            return;
+        }
+        synchronized (manifestLock) {
+            JSONArray manifest = readManifest(userDir);
+            JSONArray next = new JSONArray();
+            for (int i = 0; i < manifest.length(); i++) {
+                JSONObject item = manifest.optJSONObject(i);
+                if (item == null) continue;
+                if (!item.optBoolean("isManual", true)) {
+                    String fp = item.optString("filePath", "");
+                    if (!fp.isEmpty()) {
+                        new File(fp).delete();
+                    }
+                } else {
+                    next.put(item);
+                }
+            }
+            try { writeManifest(userDir, next); } catch (Exception ignored) {}
+        }
+        call.resolve();
     }
 
     @PluginMethod

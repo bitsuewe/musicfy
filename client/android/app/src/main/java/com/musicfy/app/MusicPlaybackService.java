@@ -30,6 +30,8 @@ import android.support.v4.media.session.PlaybackStateCompat;
 import androidx.core.app.NotificationCompat;
 import androidx.media.app.NotificationCompat.MediaStyle;
 
+import java.io.File;
+import java.io.FileInputStream;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
@@ -383,7 +385,15 @@ public class MusicPlaybackService extends Service {
                 headers.put("User-Agent", "Mozilla/5.0 (Linux; Android 14) Musicfy/1.0");
                 mp.setDataSource(getApplicationContext(), Uri.parse(url), headers);
             } else {
-                mp.setDataSource(url);
+                String localPath = url.startsWith("file://") ? Uri.parse(url).getPath() : url;
+                File localFile = (localPath != null) ? new File(localPath) : null;
+                if (localFile == null || !localFile.exists()) {
+                    handleNativeError(gen, "offline_file_missing");
+                    return;
+                }
+                try (FileInputStream fis = new FileInputStream(localFile)) {
+                    mp.setDataSource(fis.getFD());
+                }
             }
 
             mp.setOnPreparedListener(player -> {

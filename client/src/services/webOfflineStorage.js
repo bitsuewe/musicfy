@@ -1,9 +1,41 @@
+import { Capacitor, registerPlugin } from '@capacitor/core';
 import api from './api';
 
+const NativeAudio = registerPlugin('NativeAudioPlugin');
+
 const DB_NAME = 'musicfy_offline_db';
-const DB_VERSION = 3; // Bumped to 3 to purge legacy fake audio blobs
+const DB_VERSION = 4; // Bumped to 4 for strictly user-scoped manifest & audio keys
+const MIN_VALID_AUDIO_BYTES = 50000;
 
 let dbPromise = null;
+
+export const getCurrentOfflineUserId = () => {
+  try {
+    const raw = localStorage.getItem('musicfy_user');
+    if (raw) {
+      const u = JSON.parse(raw);
+      if (u && u.id) return String(u.id).trim();
+    }
+  } catch (e) {}
+  return null;
+};
+
+const isNativeAndroid = () => {
+  try {
+    return Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android';
+  } catch {
+    return false;
+  }
+};
+
+const getScopedKey = (userId, trackId) => `${userId}::${String(trackId)}`;
+
+const isRecordOwnedByUser = (record, userId) => {
+  if (!record || !userId) return false;
+  if (record.userId && String(record.userId) === String(userId)) return true;
+  if (typeof record.id === 'string' && record.id.startsWith(`${userId}::`)) return true;
+  return false;
+};
 
 export const openDB = () => {
   if (dbPromise) return dbPromise;
@@ -61,12 +93,10 @@ const notifyListeners = () => {
 
 /**
  * Automatically purge legacy synthetic placeholder audio blobs (< 50KB or audio/wav)
- * from IndexedDB so user only plays genuine audio files.
- * Kept aligned with the 50KB download validation threshold so short valid tracks are never deleted.
+ * and unscoped legacy entries from IndexedDB so accounts never share downloads.
  */
-const MIN_VALID_AUDIO_BYTES = 50000;
-
 export const purgeLegacyDummyAudio = async (passedDb = null) => {
+  if (isNativeAndroid()) return;
   try {
     const db = passedDb || await openDB();
     const audioRecords = await new Promise((resolve) => {
@@ -79,27 +109,53 @@ export const purgeLegacyDummyAudio = async (passedDb = null) => {
     for (const record of audioRecords) {
       const isWav = record.type === 'audio/wav' || record.blob?.type === 'audio/wav';
       const isTooSmall = (record.size || record.blob?.size || 0) < MIN_VALID_AUDIO_BYTES;
-      if (isWav || isTooSmall) {
-        await removeTrackDownload(record.id);
+      const isUnscoped = typeof record.id === 'string' && !record.id.includes('::') && !record.userId;
+      if (isWav || isTooSmall || isUnscoped) {
+        await removeRecordByKey(db, record.id);
       }
     }
   } catch (e) {}
 };
 
+const removeRecordByKey = async (db, key) => {
+  try {
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(['audio', 'manifest'], 'readwrite');
+      tx.objectStore('audio').delete(key);
+      tx.objectStore('manifest').delete(key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch (e) {}
+};
+
 /**
- * Check if a track is downloaded in IndexedDB (verifies both manifest & actual audio blob exist)
+ * Check if a track is downloaded for the current signed-in user.
+ * Verifies both manifest metadata and actual audio file/blob exist.
  */
 export const isTrackDownloaded = async (trackId) => {
   if (!trackId) return false;
-  const tid = String(trackId);
+  const userId = getCurrentOfflineUserId();
+  if (!userId) return false;
+
+  if (isNativeAndroid()) {
+    try {
+      const res = await NativeAudio.getOfflineFilePath({ userId, trackId: String(trackId) });
+      return Boolean(res?.exists && res?.filePath);
+    } catch {
+      return false;
+    }
+  }
+
+  const scopedKey = getScopedKey(userId, trackId);
   try {
     const db = await openDB();
     return new Promise((resolve) => {
       const tx = db.transaction(['manifest', 'audio'], 'readonly');
       let hasManifest = false;
       let hasAudio = false;
-      const mReq = tx.objectStore('manifest').get(tid);
-      const aReq = tx.objectStore('audio').getKey(tid);
+      const mReq = tx.objectStore('manifest').get(scopedKey);
+      const aReq = tx.objectStore('audio').getKey(scopedKey);
       mReq.onsuccess = () => { hasManifest = !!mReq.result; };
       aReq.onsuccess = () => { hasAudio = aReq.result !== undefined; };
       tx.oncomplete = () => resolve(hasManifest && hasAudio);
@@ -111,7 +167,7 @@ export const isTrackDownloaded = async (trackId) => {
 };
 
 /**
- * Get offline audio blob object URL for playback
+ * Offline audio URL cache for Web IndexedDB object URLs
  */
 const activeObjectUrls = new Map();
 
@@ -126,37 +182,62 @@ export const revokeAllOfflineObjectUrls = () => {
   activeObjectUrls.clear();
 };
 
-export const getOfflineAudioUrl = async (trackId) => {
+/**
+ * Returns { url, isNativeFile } for playback so Android APK plays offline files
+ * directly inside MusicPlaybackService's native MediaPlayer (keeps playing with screen off!),
+ * while browsers receive an IndexedDB blob object URL.
+ */
+export const getOfflineAudioSource = async (trackId) => {
   if (!trackId) return null;
-  const tid = String(trackId);
+  const userId = getCurrentOfflineUserId();
+  if (!userId) return null;
+
+  if (isNativeAndroid()) {
+    try {
+      const res = await NativeAudio.getOfflineFilePath({ userId, trackId: String(trackId) });
+      if (res?.exists && res?.filePath) {
+        return { url: res.filePath, isNativeFile: true };
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  const scopedKey = getScopedKey(userId, trackId);
   try {
     const db = await openDB();
     const blobRecord = await new Promise((resolve) => {
       const tx = db.transaction(['audio'], 'readonly');
       const store = tx.objectStore('audio');
-      const req = store.get(tid);
+      const req = store.get(scopedKey);
       req.onsuccess = () => resolve(req.result);
       req.onerror = () => resolve(null);
     });
 
     if (!blobRecord || !blobRecord.blob) return null;
 
-    if (activeObjectUrls.has(tid)) {
-      return activeObjectUrls.get(tid);
+    if (activeObjectUrls.has(scopedKey)) {
+      return { url: activeObjectUrls.get(scopedKey), isNativeFile: false };
     }
 
     const objectUrl = URL.createObjectURL(blobRecord.blob);
-    activeObjectUrls.set(tid, objectUrl);
-    return objectUrl;
+    activeObjectUrls.set(scopedKey, objectUrl);
+    return { url: objectUrl, isNativeFile: false };
   } catch (e) {
     return null;
   }
 };
 
+export const getOfflineAudioUrl = async (trackId) => {
+  const source = await getOfflineAudioSource(trackId);
+  return source ? source.url : null;
+};
+
 /**
- * Download a track for offline playback into IndexedDB
- * Authentic Stream Strategy: Downloads real audio stream directly from backend
- * Never substitutes dummy soundtracks or synthetic audio!
+ * Download a track for offline playback.
+ * - Android APK: Streams directly to app-private filesDir/offline/<userId>/ (zero RAM buffering, native background playback).
+ * - Web browsers: Streams with ReadableStream progress into user-scoped IndexedDB.
  */
 export const downloadTrackOffline = async (track, isManual = true, onProgress = null, onError = null) => {
   const trackId = String(track?.id || track?._id || track?.trackId || track?.videoId || '');
@@ -165,41 +246,94 @@ export const downloadTrackOffline = async (track, isManual = true, onProgress = 
     return false;
   }
 
+  const userId = getCurrentOfflineUserId();
+  if (!userId) {
+    if (onError) onError('Please sign in to download songs for offline listening.');
+    return false;
+  }
+
   if (typeof navigator !== 'undefined' && !navigator.onLine) {
     if (onError) onError('You are offline. Connect to the internet to download.');
     return false;
   }
 
-  if (onProgress) onProgress(0.05);
-
-  let blob = null;
-  let lastErrorMsg = null;
-
-  // 1. Use the configured API base URL with auth credentials (no hardcoded localhost/prod URLs)
   const apiBase = (api.defaults?.baseURL || '').replace(/\/+$/, '');
-  const safeTrackId = encodeURIComponent(trackId);
-  const candidateEndpoints = apiBase
-    ? [
-        `${apiBase}/music/download/${safeTrackId}`,
-        `${apiBase}/music/stream/${safeTrackId}`
-      ]
-    : [];
-
-  if (candidateEndpoints.length === 0) {
+  if (!apiBase) {
     if (onError) onError('API server URL is not configured.');
     return false;
   }
 
+  const safeTrackId = encodeURIComponent(trackId);
+  const candidateEndpoints = [
+    `${apiBase}/music/download/${safeTrackId}`,
+    `${apiBase}/music/stream/${safeTrackId}`
+  ];
+
   const token = (() => {
     try { return localStorage.getItem('musicfy_token'); } catch (e) { return null; }
   })();
+
+  // Android Native File Storage path (zero WebView RAM buffering!)
+  if (isNativeAndroid()) {
+    let progressHandle = null;
+    if (onProgress) {
+      onProgress(0.05);
+      try {
+        progressHandle = await NativeAudio.addListener('offlineDownloadProgress', (data) => {
+          if (data && String(data.trackId) === trackId && typeof data.progress === 'number') {
+            onProgress(data.progress);
+          }
+        });
+      } catch (e) {}
+    }
+
+    let lastNativeErr = null;
+    try {
+      for (const url of candidateEndpoints) {
+        try {
+          await NativeAudio.downloadOfflineFile({
+            userId,
+            trackId,
+            url,
+            token: token || '',
+            title: track.title || 'Track',
+            artistName: track.artistName || 'Artist',
+            thumbnail: track.thumbnail || 'https://i.ytimg.com/vi/fHI8X4OXluQ/hqdefault.jpg',
+            durationSec: Number(track.durationSec) || 200,
+            category: track.category || 'Music',
+            isManual: !!isManual
+          });
+          if (onProgress) onProgress(1.0);
+          notifyListeners();
+          return true;
+        } catch (err) {
+          lastNativeErr = err?.message || 'Download failed.';
+          if (String(lastNativeErr).toLowerCase().includes('sign in')) {
+            break;
+          }
+        }
+      }
+      if (onError) onError(lastNativeErr || 'Could not download audio for this track.');
+      return false;
+    } finally {
+      if (progressHandle && progressHandle.remove) {
+        try { progressHandle.remove(); } catch (e) {}
+      }
+    }
+  }
+
+  // Web Browser path (user-scoped IndexedDB)
+  if (onProgress) onProgress(0.05);
+
+  let blob = null;
+  let lastErrorMsg = null;
   const fetchHeaders = token ? { Authorization: `Bearer ${token}` } : {};
 
   for (const url of candidateEndpoints) {
     let timeoutId = null;
     try {
       const controller = new AbortController();
-      timeoutId = setTimeout(() => controller.abort(), 90000); // 90s for full real audio download
+      timeoutId = setTimeout(() => controller.abort(), 90000);
       const res = await fetch(url, {
         signal: controller.signal,
         mode: 'cors',
@@ -244,12 +378,11 @@ export const downloadTrackOffline = async (track, isManual = true, onProgress = 
             }
           }
         }
-        resBlob = new Blob(chunks, { type: contentType.startsWith('audio/') ? contentType : 'audio/webm' });
+        resBlob = new Blob(chunks, { type: contentType.startsWith('audio/') ? contentType : 'audio/mp4' });
       } else {
         resBlob = await res.blob();
       }
 
-      // Ensure blob is authentic audio and not an error response or small dummy
       if (resBlob && resBlob.size >= MIN_VALID_AUDIO_BYTES && !resBlob.type.includes('json') && !resBlob.type.includes('html')) {
         blob = resBlob;
         break;
@@ -268,10 +401,8 @@ export const downloadTrackOffline = async (track, isManual = true, onProgress = 
     }
   }
 
-  // 2. If real stream could not be fetched, fail honestly!
-  // NEVER generate dummy/piano synthesized audio loops.
   if (!blob || blob.size < MIN_VALID_AUDIO_BYTES) {
-    const finalReason = lastErrorMsg || `Could not download audio for this track.`;
+    const finalReason = lastErrorMsg || 'Could not download audio for this track.';
     console.warn(`Could not acquire authentic audio stream for track ${trackId}: ${finalReason}`);
     if (onError) onError(finalReason);
     return false;
@@ -279,23 +410,24 @@ export const downloadTrackOffline = async (track, isManual = true, onProgress = 
 
   if (onProgress) onProgress(0.92);
 
-  // 3. Save real audio stream to IndexedDB
+  const scopedKey = getScopedKey(userId, trackId);
   try {
     const db = await openDB();
     await new Promise((resolve, reject) => {
       const tx = db.transaction(['audio', 'manifest'], 'readwrite');
-      const audioStore = tx.objectStore('audio');
-      const manifestStore = tx.objectStore('manifest');
-
-      audioStore.put({
-        id: trackId,
-        blob: blob,
+      tx.objectStore('audio').put({
+        id: scopedKey,
+        userId,
+        trackId,
+        blob,
         size: blob.size,
-        type: blob.type || 'audio/webm'
+        type: blob.type || 'audio/mp4'
       });
 
-      manifestStore.put({
-        id: trackId,
+      tx.objectStore('manifest').put({
+        id: scopedKey,
+        userId,
+        trackId,
         title: track.title || 'Track',
         artistName: track.artistName || 'Artist',
         thumbnail: track.thumbnail || 'https://i.ytimg.com/vi/fHI8X4OXluQ/hqdefault.jpg',
@@ -315,70 +447,95 @@ export const downloadTrackOffline = async (track, isManual = true, onProgress = 
     return true;
   } catch (err) {
     console.error('Save to IndexedDB error:', err);
+    if (onError) onError('Failed to save track to local storage.');
     return false;
   }
 };
 
 /**
- * Remove a track download from IndexedDB
+ * Remove a track download for the current signed-in user
  */
 export const removeTrackDownload = async (trackId) => {
   if (!trackId) return;
-  const tid = String(trackId);
+  const userId = getCurrentOfflineUserId();
+  if (!userId) return;
 
-  if (activeObjectUrls.has(tid)) {
+  if (isNativeAndroid()) {
     try {
-      URL.revokeObjectURL(activeObjectUrls.get(tid));
+      await NativeAudio.deleteOfflineFile({ userId, trackId: String(trackId) });
+      notifyListeners();
     } catch (e) {}
-    activeObjectUrls.delete(tid);
+    return;
+  }
+
+  const scopedKey = getScopedKey(userId, trackId);
+  if (activeObjectUrls.has(scopedKey)) {
+    try {
+      URL.revokeObjectURL(activeObjectUrls.get(scopedKey));
+    } catch (e) {}
+    activeObjectUrls.delete(scopedKey);
   }
 
   try {
     const db = await openDB();
-    await new Promise((resolve, reject) => {
-      const tx = db.transaction(['audio', 'manifest'], 'readwrite');
-      tx.objectStore('audio').delete(tid);
-      tx.objectStore('manifest').delete(tid);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-    });
+    await removeRecordByKey(db, scopedKey);
     notifyListeners();
   } catch (e) {}
 };
 
 /**
- * Retrieve all downloaded tracks from IndexedDB
+ * Retrieve all downloaded tracks strictly for the current signed-in user
  */
 export const getAllDownloadedTracks = async () => {
-  try {
-    const db = await openDB();
-    const manifestList = await new Promise((resolve) => {
-      const tx = db.transaction(['manifest'], 'readonly');
-      const store = tx.objectStore('manifest');
-      const req = store.getAll();
-      req.onsuccess = () => resolve(req.result || []);
-      req.onerror = () => resolve([]);
-    });
-
-    const manualTracks = [];
-    const autoCachedTracks = [];
-
-    for (const track of manifestList) {
-      if (track.isManual) manualTracks.push(track);
-      else autoCachedTracks.push(track);
-    }
-
-    manualTracks.sort((a, b) => (b.downloadedAt || 0) - (a.downloadedAt || 0));
-    autoCachedTracks.sort((a, b) => (b.downloadedAt || 0) - (a.downloadedAt || 0));
-
-    return {
-      manualTracks,
-      autoCachedTracks,
-      allTracks: [...manualTracks, ...autoCachedTracks]
-    };
-  } catch (e) {
+  const userId = getCurrentOfflineUserId();
+  if (!userId) {
     return { manualTracks: [], autoCachedTracks: [], allTracks: [] };
   }
+
+  let manifestList = [];
+  if (isNativeAndroid()) {
+    try {
+      const res = await NativeAudio.listOfflineFiles({ userId });
+      manifestList = Array.isArray(res?.tracks) ? res.tracks : [];
+    } catch {
+      manifestList = [];
+    }
+  } else {
+    try {
+      const db = await openDB();
+      const rawList = await new Promise((resolve) => {
+        const tx = db.transaction(['manifest'], 'readonly');
+        const req = tx.objectStore('manifest').getAll();
+        req.onsuccess = () => resolve(req.result || []);
+        req.onerror = () => resolve([]);
+      });
+      manifestList = rawList
+        .filter((item) => isRecordOwnedByUser(item, userId))
+        .map((item) => ({
+          ...item,
+          id: item.trackId || String(item.id).replace(`${userId}::`, '')
+        }));
+    } catch (e) {
+      manifestList = [];
+    }
+  }
+
+  const manualTracks = [];
+  const autoCachedTracks = [];
+
+  for (const track of manifestList) {
+    if (track.isManual) manualTracks.push(track);
+    else autoCachedTracks.push(track);
+  }
+
+  manualTracks.sort((a, b) => (b.downloadedAt || 0) - (a.downloadedAt || 0));
+  autoCachedTracks.sort((a, b) => (b.downloadedAt || 0) - (a.downloadedAt || 0));
+
+  return {
+    manualTracks,
+    autoCachedTracks,
+    allTracks: [...manualTracks, ...autoCachedTracks]
+  };
 };
 
 /**
@@ -394,7 +551,7 @@ export const formatBytes = (bytes) => {
 };
 
 /**
- * Get offline storage usage
+ * Get offline storage usage strictly for the current signed-in user
  */
 export const getOfflineStorageUsage = async () => {
   const { manualTracks, autoCachedTracks, allTracks } = await getAllDownloadedTracks();
@@ -421,9 +578,20 @@ export const getOfflineStorageUsage = async () => {
 };
 
 /**
- * Purge only auto-cached songs
+ * Purge only auto-cached songs for the current signed-in user
  */
 export const clearAutoCachedTracks = async () => {
+  const userId = getCurrentOfflineUserId();
+  if (!userId) return;
+
+  if (isNativeAndroid()) {
+    try {
+      await NativeAudio.clearAutoCachedOfflineFiles({ userId });
+      notifyListeners();
+    } catch (e) {}
+    return;
+  }
+
   const { autoCachedTracks } = await getAllDownloadedTracks();
   for (const t of autoCachedTracks) {
     await removeTrackDownload(t.id);
@@ -431,15 +599,21 @@ export const clearAutoCachedTracks = async () => {
 };
 
 /**
- * Read and write offline settings
+ * Read and write offline settings (scoped per user)
  */
+const getSettingsKey = () => {
+  const userId = getCurrentOfflineUserId();
+  return userId ? `offline_settings::${userId}` : 'offline_settings';
+};
+
 export const getOfflineSettings = async () => {
   const defaults = { smartDownloadLimit: 50, smartDownloadEnabled: true };
   try {
     const db = await openDB();
+    const key = getSettingsKey();
     return new Promise((resolve) => {
       const tx = db.transaction(['settings'], 'readonly');
-      const req = tx.objectStore('settings').get('offline_settings');
+      const req = tx.objectStore('settings').get(key);
       req.onsuccess = () => resolve(req.result ? req.result.value : defaults);
       req.onerror = () => resolve(defaults);
     });
@@ -453,9 +627,10 @@ export const updateOfflineSettings = async (updates) => {
   const next = { ...current, ...updates };
   try {
     const db = await openDB();
+    const key = getSettingsKey();
     await new Promise((resolve, reject) => {
       const tx = db.transaction(['settings'], 'readwrite');
-      tx.objectStore('settings').put({ key: 'offline_settings', value: next });
+      tx.objectStore('settings').put({ key, value: next });
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });

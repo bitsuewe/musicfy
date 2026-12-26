@@ -48,6 +48,7 @@ export default function Library({ onRequestCreatePlaylist, onAddToPlaylist }) {
   const [storageUsage, setStorageUsage] = useState(null);
   const [offlineSettings, setOfflineSettings] = useState(null);
   const [showSettingsModal, setShowSettingsModal] = useState(false);
+  const [confirmClearAuto, setConfirmClearAuto] = useState(false);
 
   useEffect(() => {
     fetchLibrary();
@@ -78,10 +79,14 @@ export default function Library({ onRequestCreatePlaylist, onAddToPlaylist }) {
   };
 
   const handleClearAutoCache = async () => {
-    if (window.confirm('Clear all smart auto-cached songs? Your manually pinned downloads will remain safe.')) {
-      await clearAutoCachedTracks();
-      loadOfflineData();
+    if (!confirmClearAuto) {
+      setConfirmClearAuto(true);
+      setTimeout(() => setConfirmClearAuto(false), 4000);
+      return;
     }
+    setConfirmClearAuto(false);
+    await clearAutoCachedTracks();
+    loadOfflineData();
   };
 
   const toggleSmartLimit = async (limit) => {
@@ -435,10 +440,18 @@ export default function Library({ onRequestCreatePlaylist, onAddToPlaylist }) {
             {/* Clear Auto Cache */}
             <button
               onClick={handleClearAutoCache}
-              className="w-full py-2.5 px-4 rounded-xl bg-red-500/10 hover:bg-red-500/20 border border-red-500/30 text-red-400 font-bold text-xs flex items-center justify-center gap-2 transition-colors"
+              className={`w-full py-2.5 px-4 rounded-xl border font-bold text-xs flex items-center justify-center gap-2 transition-colors ${
+                confirmClearAuto
+                  ? 'bg-red-600 hover:bg-red-700 border-red-400 text-white'
+                  : 'bg-red-500/10 hover:bg-red-500/20 border-red-500/30 text-red-400'
+              }`}
             >
               <Trash2 className="w-4 h-4" />
-              <span>Clear Smart Auto-Cache ({storageUsage?.formattedAuto || '0 MB'})</span>
+              <span>
+                {confirmClearAuto
+                  ? 'Tap again to clear Smart Auto-Cache'
+                  : `Clear Smart Auto-Cache (${storageUsage?.formattedAuto || '0 MB'})`}
+              </span>
             </button>
           </div>
         </div>

@@ -2,7 +2,7 @@ import React, { createContext, useContext, useState, useEffect, useRef, useCallb
 import { registerPlugin, Capacitor } from '@capacitor/core';
 import api from '../services/api';
 import {
-  getOfflineAudioUrl,
+  getOfflineAudioSource,
   getAllDownloadedTracks,
   isTrackDownloaded
 } from '../services/webOfflineStorage';
@@ -1022,14 +1022,49 @@ export const PlayerProvider = ({ children }) => {
       isChangingTrackRef.current = false;
     };
 
-    getOfflineAudioUrl(track.id).then(async (offlineUrl) => {
+    getOfflineAudioSource(track.id).then(async (offlineSource) => {
       if (requestId !== playRequestIdRef.current) return;
       const audioEl = typeof document !== 'undefined' ? document.getElementById('musicfy-offline-audio') : null;
 
-      // 1. Offline cached track (zero latency, native background audio)
-      if (offlineUrl && audioEl) {
-        startDirectAudio(audioEl, offlineUrl, startTime, false, 0);
-        return;
+      // 1. Offline cached track (zero latency, native background audio even with screen off!)
+      if (offlineSource && offlineSource.url) {
+        if (offlineSource.isNativeFile && Capacitor.isNativePlatform()) {
+          activeEngineRef.current = 'native';
+          activeAudioIsRemoteRef.current = false;
+          streamExpiresAtRef.current = 0;
+          isChangingTrackRef.current = false;
+
+          if (audioEl) {
+            try {
+              audioEl.onerror = null;
+              audioEl.pause();
+              audioEl.removeAttribute('src');
+              audioEl.load();
+            } catch (e) {}
+          }
+          if (playerRef.current && playerRef.current.pauseVideo) {
+            try { playerRef.current.pauseVideo(); } catch (e) {}
+          }
+
+          try {
+            await NativeAudio.playUrl({
+              url: offlineSource.url,
+              title: track.title || 'Musicfy',
+              artist: track.artistName || 'Playing Music',
+              artwork: track.thumbnail || 'https://i.ytimg.com/vi/fHI8X4OXluQ/hqdefault.jpg',
+              position: Math.max(0, Math.round(startTime || 0)),
+              duration: Math.max(0, Math.round(track.durationSec || 200)),
+              volume: Math.max(0, Math.min(1, (isMuted ? 0 : volume) / 100))
+            });
+            return;
+          } catch (nativeOfflineErr) {
+            console.warn('Native offline playback failed:', nativeOfflineErr);
+            if (requestId !== playRequestIdRef.current) return;
+          }
+        } else if (audioEl) {
+          startDirectAudio(audioEl, offlineSource.url, startTime, false, 0);
+          return;
+        }
       }
 
       // 2. Signed-in online track via short-lived HMAC-signed stream
@@ -1496,7 +1531,7 @@ export const PlayerProvider = ({ children }) => {
   // Native Android Media Notification, Lock Screen & MediaPlayer Event Listeners
   // Keep latest handlers in a ref so listeners are registered only once (prevents dropped events)
   const nativeHandlersRef = useRef({});
-  nativeHandlersRef.current = { togglePlay, pauseTrack, playNext, playPrev, seekTo, handleTrackEnded, saveState };
+  nativeHandlersRef.current = { togglePlay, pauseTrack, playNext, playPrev, seekTo, handleTrackEnded, saveState, showToast };
 
   useEffect(() => {
     if (!Capacitor.isNativePlatform()) return;
@@ -1589,6 +1624,7 @@ export const PlayerProvider = ({ children }) => {
       } else if (data.state === 'error') {
         if (activeEngineRef.current !== 'native') return;
         console.warn('Native MediaPlayer error, falling back to YouTube:', data.detail || 'unknown');
+        h.showToast('Background stream unavailable — playing via YouTube');
         if (typeof startYouTubeFallbackRef.current === 'function') {
           startYouTubeFallbackRef.current(currentTimeRef.current || 0);
         }
