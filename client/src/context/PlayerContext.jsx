@@ -127,10 +127,12 @@ export const PlayerProvider = ({ children }) => {
   const audioContextRef = useRef(null);
   const keepAliveOscRef = useRef(null);
 
-  // Web Audio Continuous Background Keeper: Keeps the browser tab marked as Audible and active
+  // Web Audio Continuous Background Keeper: Keeps browser tabs audible (skip on native Android where MusicPlaybackService handles backgrounding,
+  // because a second silent <audio> anchor fights Android WebView's audio focus and auto-pauses the real track!)
   const startKeepAliveAudio = useCallback(() => {
     try {
       if (typeof window === 'undefined') return;
+      if (Capacitor.isNativePlatform()) return;
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
       if (!AudioCtx) return;
 
@@ -622,6 +624,7 @@ export const PlayerProvider = ({ children }) => {
           if (event.data === window.YT.PlayerState.PLAYING) {
             isChangingTrackRef.current = false;
             userInitiatedPauseRef.current = false;
+            isPlayingRef.current = true;
             setIsPlaying(true);
             startKeepAliveAudio();
             requestWakeLock();
@@ -667,6 +670,7 @@ export const PlayerProvider = ({ children }) => {
     if (playerRef.current && playerRef.current.pauseVideo) {
       try { playerRef.current.pauseVideo(); } catch (e) {}
     }
+    isPlayingRef.current = false;
     setIsPlaying(false);
     stopKeepAliveAudio();
     releaseWakeLock();
@@ -834,6 +838,7 @@ export const PlayerProvider = ({ children }) => {
     }
 
     setCurrentTrack(track);
+    isPlayingRef.current = true;
     setIsPlaying(true);
     setCurrentTime(startTime);
     setDuration(track.durationSec || 200);
@@ -961,6 +966,7 @@ export const PlayerProvider = ({ children }) => {
 
       audioEl.onplay = () => {
         if (requestId !== playRequestIdRef.current) return;
+        isPlayingRef.current = true;
         setIsPlaying(true);
         updateMediaSessionPlaybackState(true);
         startKeepAliveAudio();
@@ -969,6 +975,7 @@ export const PlayerProvider = ({ children }) => {
       audioEl.onpause = () => {
         if (requestId !== playRequestIdRef.current) return;
         if (userInitiatedPauseRef.current) {
+          isPlayingRef.current = false;
           setIsPlaying(false);
           updateMediaSessionPlaybackState(false);
         } else if (isPlayingRef.current && !isChangingTrackRef.current && !audioEl.ended) {
@@ -1033,12 +1040,18 @@ export const PlayerProvider = ({ children }) => {
       if (playerRef.current && playerRef.current.pauseVideo) {
         try { playerRef.current.pauseVideo(); } catch (e) {}
       }
+      isPlayingRef.current = false;
       setIsPlaying(false);
       stopKeepAliveAudio();
       releaseWakeLock();
       updateMediaSessionPlaybackState(false);
       saveState();
     } else {
+      // If guest resumes from >= 30s (e.g. saved position from earlier), restart preview at 0 instead of pausing instantly
+      if (!userRef.current && currentTimeRef.current >= 30) {
+        seekTo(0);
+      }
+
       // If resuming a remote signed <audio> URL that has expired (or is within 30s of expiry), mint a fresh one
       if (
         activeEngineRef.current === 'audio' &&
@@ -1053,6 +1066,7 @@ export const PlayerProvider = ({ children }) => {
       }
 
       userInitiatedPauseRef.current = false;
+      isPlayingRef.current = true;
       startKeepAliveAudio();
       requestWakeLock();
       startPipAnimation(currentTrackRef.current);
